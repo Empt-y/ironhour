@@ -49,6 +49,55 @@ fn engine(sim: &Simulation) -> &ScriptEngine {
 }
 
 #[test]
+fn generic_team_area_hooks_fire_once_per_entry() {
+    use ih_sim::script_engine::teams::{Prototype, Team};
+    let mut defs = Definitions::default();
+    defs.add_document(ih_ini::parse(b"Object Soldier\nKindOf = INFANTRY\nEnd\n"));
+    let mut map = (*sim().map).clone();
+    map.triggers.push(ih_formats::map::PolygonTrigger {
+        name: "Zone".into(),
+        layer: String::new(),
+        id: 1,
+        is_water: false,
+        is_river: false,
+        river_start: 0,
+        points: vec![[100, 100, 0], [200, 100, 0], [200, 200, 0], [100, 200, 0]],
+    });
+    let mut sim = Simulation::new(Arc::new(map), Arc::new(Templates::from_definitions(&defs)), 7);
+    let unit = sim.spawn("Soldier", [50.0, 150.0], 1).unwrap();
+    let mut hook = script(
+        "Entry",
+        vec![call("TEAM_ENTERED_AREA_ENTIRELY", vec![s("<This Team>"), s("Zone"), i(3)])],
+        vec![call("INCREMENT_COUNTER", vec![i(1), s("Entries")])],
+    );
+    hook.active = false;
+    let list = ScriptList { scripts: vec![hook], ..Default::default() };
+    let mut e = ScriptEngine::new(vec![Side::new(1, Difficulty::Normal, &list)]);
+    e.prototypes.insert("TestTeam".into(), Prototype { player: 1, hooks: vec!["Entry".into()], ..Default::default() });
+    e.teams.insert(
+        1,
+        Team {
+            prototype: "TestTeam".into(),
+            player: 1,
+            ready: true,
+            members: [unit].into_iter().collect(),
+            ..Default::default()
+        },
+    );
+    sim.start_scripts(e);
+    run(&mut sim, 2);
+    assert!(!engine(&sim).counters.contains_key("Entries"));
+    sim.objects.get_mut(&unit).unwrap().position = [150.0, 150.0, 0.0];
+    run(&mut sim, 10);
+    assert_eq!(engine(&sim).counters["Entries"].value, 1);
+    sim.objects.get_mut(&unit).unwrap().position = [50.0, 150.0, 0.0];
+    run(&mut sim, 2);
+    sim.objects.get_mut(&unit).unwrap().position = [150.0, 150.0, 0.0];
+    run(&mut sim, 2);
+    assert_eq!(engine(&sim).counters["Entries"].value, 2);
+}
+
+#[test]
 fn world_conditions_use_qualified_players_lists_and_construction_state() {
     let mut defs = Definitions::default();
     defs.add_document(ih_ini::parse(b"Object Soldier\n KindOf = INFANTRY\nEnd\n"));

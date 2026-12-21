@@ -659,6 +659,14 @@ impl App {
                 });
             }
             sim.clear_skirmish_start_positions(&players)?;
+            sim.configure_match(
+                setup
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, slot)| !matches!(slot.kind, SlotKind::Open | SlotKind::Closed))
+                    .map(|(i, slot)| (base + i as u32, slot.team)),
+            );
             let scb = self
                 .vfs
                 .read(r"Data\Scripts\SkirmishScripts.scb")?
@@ -1236,6 +1244,27 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => {
                 if let Err(e) = s.render(&self.world, &self.vfs, &self.language) {
                     self.fail(event_loop, e);
+                    return;
+                }
+                if s.ui.is_none()
+                    && s.hud.is_some()
+                    && let Some(result) = s
+                        .simulation
+                        .as_ref()
+                        .and_then(|sim| sim.match_state.as_ref())
+                        .and_then(|state| state.result.clone())
+                {
+                    for (player, name) in &mut s.scores.names {
+                        let outcome = if result.winners.is_empty() {
+                            "draw"
+                        } else if result.winners.contains(player) {
+                            "winner"
+                        } else {
+                            "defeated"
+                        };
+                        *name = format!("{name} ({outcome})");
+                    }
+                    self.hud_action(event_loop, "score");
                 }
             }
             WindowEvent::Focused(f) => {

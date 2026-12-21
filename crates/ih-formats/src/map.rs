@@ -272,6 +272,8 @@ pub struct Map {
     pub tiles: Option<BlendTiles>,
     pub world: Dict,
     pub objects: Vec<MapObject>,
+    /// Directed waypoint links (`TerrainLogic::parseWaypointData`).
+    pub waypoint_links: Vec<[i32; 2]>,
     pub triggers: Vec<PolygonTrigger>,
     pub lighting: Option<Lighting>,
     pub sides: SidesList,
@@ -300,6 +302,16 @@ impl Map {
                 "BlendTileData" => map.parse_blend_tiles(&mut c, chunk.version)?,
                 "WorldInfo" => map.world = c.dict(&toc)?,
                 "ObjectsList" => map.parse_objects(&mut c, &toc)?,
+                "WaypointsList" => {
+                    let count = c.i32()?;
+                    if count < 0 || count as usize > c.remaining() / 8 {
+                        return Err(c.corrupt("invalid waypoint link count"));
+                    }
+                    for _ in 0..count {
+                        map.waypoint_links.push([c.i32()?, c.i32()?]);
+                    }
+                    c.expect_end(&mut map.warnings);
+                }
                 "PolygonTriggers" => map.parse_triggers(&mut c, chunk.version)?,
                 "GlobalLighting" => map.parse_lighting(&mut c, chunk.version)?,
                 "SidesList" => map.parse_sides(&mut c, &toc, chunk.version)?,
@@ -836,6 +848,17 @@ mod tests {
 
     fn i(v: i32) -> [u8; 4] {
         v.to_le_bytes()
+    }
+
+    #[test]
+    fn waypoint_links_keep_direction_and_reject_truncated_lists() {
+        let mut w = W { names: vec![], out: vec![] };
+        let body: Vec<_> = [2, 10, 20, 20, 30].into_iter().flat_map(i).collect();
+        w.chunk("WaypointsList", 1, &body);
+        assert_eq!(Map::parse(&w.finish()).unwrap().waypoint_links, [[10, 20], [20, 30]]);
+        let mut w = W { names: vec![], out: vec![] };
+        w.chunk("WaypointsList", 1, &i(1));
+        assert!(Map::parse(&w.finish()).is_err());
     }
 
     #[test]

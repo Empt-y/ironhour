@@ -193,15 +193,8 @@ impl Simulation {
             .collect()
     }
     pub(crate) fn player_relationship(&self, player: u32, other: u32) -> crate::weapons::Relationship {
-        use crate::weapons::Relationship::*;
         let owner = self.objects[&other].owner;
-        if owner == player {
-            Allies
-        } else if owner == 0 || player == 0 {
-            Neutral
-        } else {
-            Enemies
-        }
+        self.players_relationship(player, owner)
     }
     /// `isRemovableForConstruction`.
     fn removable(&self, id: u32) -> bool {

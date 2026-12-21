@@ -455,6 +455,7 @@ impl Templates {
             guard_return_scan: ms("GuardEnemyReturnScanRate", a.guard_return_scan),
             attack_uses_los: flag("AttackUsesLineOfSight", a.attack_uses_los),
             attack_ignore_insignificant: flag("AttackIgnoreInsignificantBuildings", a.attack_ignore_insignificant),
+            supply_safe_radius: global(defs, "AIData", "SupplyCenterSafeRadius").unwrap_or(a.supply_safe_radius),
         };
         out.production = crate::production::ProductionSettings {
             min_low_energy_speed: global(defs, "GameData", "MinLowEnergyProductionSpeed").unwrap_or(0.0),

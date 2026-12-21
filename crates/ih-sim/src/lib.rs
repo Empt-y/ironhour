@@ -15,6 +15,7 @@ pub mod group;
 pub mod guard;
 pub mod locomotion;
 pub mod map_objects;
+pub mod match_state;
 pub mod missiles;
 pub mod navigation;
 pub mod notices;

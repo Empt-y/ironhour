@@ -57,7 +57,7 @@ fn script_team_work_orders_use_factory_production_and_assign_members() {
     let parameter = |string: &str| Parameter { kind: 3, int: 0, real: 0.0, string: string.into(), coord: None };
     let build = Call { index: 0, name: Some("BUILD_TEAM".into()), params: vec![parameter("Attackers")] };
     let truth = Call { index: 0, name: Some("CONDITION_TRUE".into()), params: vec![] };
-    let list = ScriptList {
+    let mut list = ScriptList {
         scripts: vec![
             Script {
                 active: true,
@@ -84,6 +84,12 @@ fn script_team_work_orders_use_factory_production_and_assign_members() {
         ],
         ..Default::default()
     };
+    let mut generic = list.scripts[1].clone();
+    generic.name = "Generic".into();
+    generic.active = false;
+    generic.subroutine = false;
+    generic.actions[0].params[1].string = "GenericRuns".into();
+    list.scripts.push(generic);
     let mut engine = ScriptEngine::new(vec![Side::new(1, Difficulty::Normal, &list)]);
     engine.prototypes.insert(
         "Attackers".into(),
@@ -92,6 +98,7 @@ fn script_team_work_orders_use_factory_production_and_assign_members() {
             units: vec![("Soldier".into(), 2, 2)],
             limit: 2,
             on_create: "Created".into(),
+            hooks: vec!["Generic".into()],
             ..Default::default()
         },
     );
@@ -103,6 +110,7 @@ fn script_team_work_orders_use_factory_production_and_assign_members() {
     assert_eq!(s.money(1), 200);
     let engine = s.script_engine.as_ref().unwrap();
     assert_eq!(engine.counters["Creations"].value, 2, "creation hooks have independent one-shot state");
+    assert_eq!(engine.counters["GenericRuns"].value, 2, "generic one-shots run independently per team");
     assert!(engine.teams.values().all(|t| t.ready && t.pending.is_empty() && t.members.len() == 2));
     assert!(engine.teams[&1].members.is_disjoint(&engine.teams[&2].members));
 }
@@ -125,6 +133,87 @@ fn one_shot_supply_spawn_waits_for_construction_and_costs_nothing() {
     }
     assert_eq!(soldiers(&s).len(), 1);
     assert_eq!(s.money(1), 0);
+}
+
+#[test]
+fn sequential_script_waits_for_approach_path_before_running_next_action() {
+    use ih_formats::{
+        map::{Dict, DictValue, MapObject},
+        scripts::{Call, Parameter, Script, ScriptList},
+    };
+    use ih_sim::script_engine::{Difficulty, ScriptEngine, Side, SkirmishPlayer, teams::Team};
+    let mut s = sim();
+    let unit = s.spawn("Soldier", [300.0, 300.0], 1).unwrap();
+    let map = Arc::make_mut(&mut s.map);
+    for (id, x) in [(10, 400.0), (20, 600.0)] {
+        map.objects.push(MapObject {
+            position: [x, 300.0, 0.0],
+            angle: 0.0,
+            flags: 0,
+            name: "Waypoint".into(),
+            properties: Dict(vec![
+                ("waypointID".into(), DictValue::Int(id)),
+                ("waypointPathLabel1".into(), DictValue::Ascii("Center2".into())),
+            ]),
+        });
+    }
+    map.waypoint_links.push([10, 20]);
+    let param = |v: &str| Parameter { kind: 3, int: 0, real: 0.0, string: v.into(), coord: None };
+    let call = |name: &str, params: Vec<Parameter>| Call { index: 0, name: Some(name.into()), params };
+    let list = ScriptList {
+        scripts: vec![
+            Script {
+                active: true,
+                one_shot: true,
+                difficulty: [true; 3],
+                conditions: vec![vec![call("CONDITION_TRUE", vec![])]],
+                actions: vec![call("TEAM_EXECUTE_SEQUENTIAL_SCRIPT", vec![param("Attackers"), param("Route")])],
+                ..Default::default()
+            },
+            Script {
+                name: "Route".into(),
+                subroutine: true,
+                actions: vec![
+                    call("SKIRMISH_FOLLOW_APPROACH_PATH", vec![param("<This Team>"), param("Center")]),
+                    call("INCREMENT_COUNTER", vec![Parameter { int: 1, ..param("") }, param("Arrived")]),
+                ],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let players = vec![
+        SkirmishPlayer { player: 1, side: "America".into(), start: 0, ai: None, name: "player0".into() },
+        SkirmishPlayer {
+            player: 2,
+            side: "China".into(),
+            start: 1,
+            ai: Some(Difficulty::Normal),
+            name: "player1".into(),
+        },
+    ];
+    let mut engine = ScriptEngine::new(vec![Side::new(1, Difficulty::Normal, &list)]).with_players(players);
+    engine.teams.insert(
+        1,
+        Team {
+            player: 1,
+            prototype: "Attackers".into(),
+            members: [unit].into_iter().collect(),
+            ready: true,
+            ..Default::default()
+        },
+    );
+    s.start_scripts(engine);
+    for _ in 0..3 {
+        s.step();
+    }
+    assert!(!s.script_engine.as_ref().unwrap().counters.contains_key("Arrived"));
+    for _ in 0..600 {
+        s.step();
+    }
+    assert_eq!(s.script_engine.as_ref().unwrap().counters["Arrived"].value, 1);
+    assert!(s.objects[&unit].position[0] > 580.0);
+    assert!(s.script_engine.as_ref().unwrap().teams[&1].sequence.is_none());
 }
 /// Steps until a new soldier appears; returns the frame it was made on.
 fn until_soldier(s: &mut Simulation, limit: u32) -> Option<u32> {

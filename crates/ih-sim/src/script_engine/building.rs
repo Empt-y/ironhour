@@ -18,6 +18,12 @@ pub struct Base {
     pub units: bool,
     pub next_frame: u32,
     pub gatherers: u32,
+    pub center: [f32; 2],
+    pub radius: f32,
+    pub defense: String,
+    pub defense_extra: f32,
+    pub front_count: u32,
+    pub flank_count: u32,
 }
 
 fn field(b: &ih_ini::Block, name: &str) -> Vec<String> {
@@ -190,9 +196,17 @@ impl Simulation {
             buildings[anchor].object = Some(center.id);
             buildings[anchor].remaining -= 1;
             let mut gatherers = 1;
+            let mut defense = String::new();
+            let mut defense_extra = 0.0;
             for data in defs.ordered("AIData") {
+                if let Some(v) =
+                    field(data, "SkirmishBaseDefenseExtraDistance").first().and_then(|v| v.parse::<f32>().ok())
+                {
+                    defense_extra = v;
+                }
                 data.walk(&mut |b, _| {
                     if b.kind == "SideInfo" && b.args().first() == Some(&player.side) {
+                        defense = field(b, "BaseDefenseStructure1").first().cloned().unwrap_or_default();
                         let key = match player.ai.unwrap() {
                             Difficulty::Easy => "ResourceGatherersEasy",
                             Difficulty::Normal => "ResourceGatherersNormal",
@@ -202,7 +216,42 @@ impl Simulation {
                     }
                 });
             }
-            e.bases.insert(player.player, Base { buildings, enabled: false, units: false, next_frame: 0, gatherers });
+            let mut base_center = [0.0; 2];
+            for b in &buildings {
+                base_center[0] += b.position[0];
+                base_center[1] += b.position[1];
+            }
+            for v in &mut base_center {
+                *v /= buildings.len().max(1) as f32;
+            }
+            let base_radius = buildings
+                .iter()
+                .filter_map(|b| {
+                    self.templates.objects.get(&b.template).map(|t| {
+                        let radius = t.collision_radius() * 0.4;
+                        ih_math::length([
+                            (b.position[0] - base_center[0]).abs() + radius,
+                            (b.position[1] - base_center[1]).abs() + radius,
+                        ])
+                    })
+                })
+                .fold(0.0, f32::max);
+            e.bases.insert(
+                player.player,
+                Base {
+                    buildings,
+                    enabled: false,
+                    units: false,
+                    next_frame: 0,
+                    gatherers,
+                    center: base_center,
+                    radius: base_radius,
+                    defense,
+                    defense_extra,
+                    front_count: 0,
+                    flank_count: 0,
+                },
+            );
         }
         self.script_engine = Some(e);
     }
@@ -445,6 +494,101 @@ impl Simulation {
                     break;
                 }
             }
+        }
+    }
+
+    pub(super) fn request_perimeter_building(
+        &self,
+        e: &mut ScriptEngine,
+        player: u32,
+        template: Option<&str>,
+        flank: bool,
+    ) {
+        let Some(base) = e.bases.get(&player).cloned() else { return };
+        let template = template.unwrap_or(&base.defense);
+        let Some(t) = self.templates.objects.get(template) else { return };
+        let radius = (base.radius + base.defense_extra).max(1.0);
+        let spacing = t.collision_radius() * 4.0 / radius;
+        let start = e.players.iter().find(|p| p.player == player).map_or(0, |p| p.start) + 1;
+        let mut count = if flank { base.flank_count } else { base.front_count };
+        let mut position = None;
+        for _ in 0..64 {
+            let label = format!(
+                "{}{start}",
+                if !flank {
+                    "Center"
+                } else if count.is_multiple_of(2) {
+                    "Backdoor"
+                } else {
+                    "Flank"
+                }
+            );
+            let goal = self
+                .map
+                .objects
+                .iter()
+                .filter(|o| {
+                    (1..=3).any(|i| {
+                        o.properties
+                            .ascii(&format!("waypointPathLabel{i}"))
+                            .is_some_and(|v| v.eq_ignore_ascii_case(&label))
+                    })
+                })
+                .min_by(|a, b| {
+                    ih_math::length([a.position[0] - base.center[0], a.position[1] - base.center[1]])
+                        .total_cmp(&ih_math::length([b.position[0] - base.center[0], b.position[1] - base.center[1]]))
+                })
+                .map(|o| [o.position[0], o.position[1]]);
+            let goal = if let Some(goal) = goal {
+                goal
+            } else {
+                if flank {
+                    break;
+                }
+                let Some(enemy) = e.enemies.get(&player) else { break };
+                let Some(o) = self.objects.values().find(|o| {
+                    o.owner == *enemy && !o.dead && self.templates.objects[&o.template].has_kind("STRUCTURE")
+                }) else {
+                    break;
+                };
+                [o.position[0], o.position[1]]
+            };
+            let selector = if flank { count / 2 } else { count };
+            let offset = if selector.is_multiple_of(2) {
+                (selector / 2) as f32 * spacing
+            } else {
+                -(selector.div_ceil(2) as f32) * spacing
+            };
+            if offset.abs() > std::f32::consts::PI / 3.0 {
+                break;
+            }
+            count += 1;
+            let angle = ih_math::atan2(goal[1] - base.center[1], goal[0] - base.center[0]) + offset;
+            let at = [base.center[0] + radius * ih_math::cos(angle), base.center[1] + radius * ih_math::sin(angle)];
+            if self.location_legal_to_build(template, at, t.number("PlacementViewAngle", 0.0).to_radians(), None)
+                == crate::construction::LegalBuild::Ok
+            {
+                position = Some(at);
+                break;
+            }
+        }
+        let base = e.bases.get_mut(&player).unwrap();
+        if flank {
+            base.flank_count = count;
+        } else {
+            base.front_count = count;
+        }
+        if let Some(position) = position {
+            base.buildings.push(Building {
+                template: template.to_string(),
+                position,
+                angle: t.number("PlacementViewAngle", 0.0).to_radians(),
+                object: None,
+                priority: true,
+                automatic: false,
+                remaining: 1,
+            });
+            base.next_frame = self.frame;
         }
     }
 }

@@ -2,6 +2,44 @@
 use super::*;
 
 impl Simulation {
+    fn script_team_area_bits(&self, team: &super::teams::Team, area: &ih_formats::map::PolygonTrigger, mask: u8) -> u8 {
+        let considered: u8 = (mask & 1) | ((mask & 2) << 2);
+        let mut any = false;
+        let mut all = true;
+        let mut count = 0;
+        for id in &team.members {
+            if let Some(o) = self.objects.get(id).filter(|o| !o.dead) {
+                let surfaces = self.templates.objects[&o.template]
+                    .locomotor()
+                    .and_then(|n| self.templates.locomotors.get(n))
+                    .map_or(1, |l| l.surface_mask());
+                if surfaces & considered == 0 {
+                    continue;
+                }
+                count += 1;
+                let inside = Self::script_inside(area, o.position);
+                any |= inside;
+                all &= inside;
+            }
+        }
+        u8::from(any) | (u8::from(all && count > 0) << 1)
+    }
+
+    pub(super) fn refresh_script_team_areas(&self, e: &mut ScriptEngine) {
+        for team in e.teams.values_mut() {
+            let keys: Vec<_> = team.areas.keys().cloned().collect();
+            for (name, mask) in keys {
+                let current = self
+                    .map
+                    .triggers
+                    .iter()
+                    .find(|t| t.name == name)
+                    .map_or(0, |area| self.script_team_area_bits(team, area, mask));
+                let state = team.areas.get_mut(&(name, mask)).unwrap();
+                *state = (state.1, current);
+            }
+        }
+    }
     pub(super) fn script_area<'a>(
         &'a self,
         e: &ScriptEngine,
@@ -62,6 +100,113 @@ impl Simulation {
         let n = |i| param_int(c, i);
         let player = |i| e.player_named(s(i));
         Some(match name_of(c) {
+            "TEAM_INSIDE_AREA_PARTIALLY"
+            | "TEAM_INSIDE_AREA_ENTIRELY"
+            | "TEAM_OUTSIDE_AREA_ENTIRELY"
+            | "TEAM_ENTERED_AREA_PARTIALLY"
+            | "TEAM_ENTERED_AREA_ENTIRELY"
+            | "TEAM_EXITED_AREA_PARTIALLY"
+            | "TEAM_EXITED_AREA_ENTIRELY" => {
+                let Some(area) = self.script_area(e, s(1)) else { return Some(false) };
+                e.team_ids(s(0)).into_iter().any(|id| {
+                    let key = (area.name.clone(), n(2) as u8);
+                    let current = self.script_team_area_bits(&e.teams[&id], area, n(2) as u8);
+                    let (before, now) = *e.teams.get_mut(&id).unwrap().areas.entry(key).or_insert((0, current));
+                    match name_of(c) {
+                        "TEAM_INSIDE_AREA_PARTIALLY" => now & 1 != 0,
+                        "TEAM_INSIDE_AREA_ENTIRELY" => now & 2 != 0,
+                        "TEAM_OUTSIDE_AREA_ENTIRELY" => !e.teams[&id].members.is_empty() && now & 1 == 0,
+                        "TEAM_ENTERED_AREA_PARTIALLY" => before & 1 == 0 && now & 1 != 0,
+                        "TEAM_ENTERED_AREA_ENTIRELY" => before & 2 == 0 && now & 2 != 0,
+                        "TEAM_EXITED_AREA_PARTIALLY" => before & 2 != 0 && now & 2 == 0,
+                        _ => before & 1 != 0 && now & 1 == 0,
+                    }
+                })
+            }
+            "TEAM_SOME_HAVE_OBJECT_STATUS" | "TEAM_ALL_HAS_OBJECT_STATUS" => {
+                let mask = crate::construction::status_bits(&[s(1)]);
+                let units: Vec<_> = e
+                    .team_ids(s(0))
+                    .into_iter()
+                    .flat_map(|id| e.teams[&id].members.iter().copied())
+                    .filter_map(|id| self.objects.get(&id))
+                    .filter(|o| !o.dead)
+                    .collect();
+                if name_of(c) == "TEAM_SOME_HAVE_OBJECT_STATUS" {
+                    units.iter().any(|o| o.status & mask != 0)
+                } else {
+                    !units.is_empty() && units.iter().all(|o| o.status & mask != 0)
+                }
+            }
+            "NAMED_INSIDE_AREA" | "NAMED_OUTSIDE_AREA" => self.script_named(s(0)).is_some_and(|o| {
+                self.script_area(e, s(1))
+                    .is_some_and(|area| Self::script_inside(area, o.position) == (name_of(c) == "NAMED_INSIDE_AREA"))
+            }),
+            "UNIT_HEALTH" => self.script_named(s(0)).and_then(|o| o.health.as_ref()).is_some_and(|h| {
+                h.max > 0.0 && compare(((h.current * 100.0 + h.max / 2.0) / h.max) as i32, n(1), n(2))
+            }),
+            "SKIRMISH_PLAYER_HAS_UNITS_IN_AREA" | "SKIRMISH_PLAYER_IS_OUTSIDE_AREA" => player(0).is_some_and(|p| {
+                self.script_area(e, s(1)).is_some_and(|area| {
+                    self.objects.values().any(|o| o.owner == p && !o.dead && Self::script_inside(area, o.position))
+                        == (name_of(c) == "SKIRMISH_PLAYER_HAS_UNITS_IN_AREA")
+                })
+            }),
+            "SUPPLY_SOURCE_SAFE" => player(0).is_some_and(|p| {
+                let center = e.bases.get(&p).map_or([0.0; 2], |b| b.center);
+                let source = self
+                    .objects
+                    .values()
+                    .filter(|o| {
+                        !o.dead
+                            && o.dock.as_ref().is_some_and(|d| {
+                                d.kind == crate::supply::DockKind::Warehouse
+                                    && d.boxes.saturating_mul(self.templates.supply_box_value as i32) >= n(1)
+                            })
+                    })
+                    .min_by(|a, b| {
+                        ih_math::length([a.position[0] - center[0], a.position[1] - center[1]])
+                            .total_cmp(&ih_math::length([b.position[0] - center[0], b.position[1] - center[1]]))
+                    });
+                source.is_none_or(|source| {
+                    let radius = self.templates.ai.supply_safe_radius
+                        + self.templates.objects[&source.template].collision_radius();
+                    !self.objects.values().any(|o| {
+                        !o.dead
+                            && self.players_relationship(p, o.owner) == crate::weapons::Relationship::Enemies
+                            && {
+                                let t = &self.templates.objects[&o.template];
+                                !t.has_kind("HARVESTER")
+                                    && !t.has_kind("DOZER")
+                                    && !t.has_kind("INERT")
+                                    && !t.has_kind("INSIGNIFICANT")
+                            }
+                            && ih_math::length([o.position[0] - source.position[0], o.position[1] - source.position[1]])
+                                <= radius
+                    })
+                })
+            }),
+            "MULTIPLAYER_ALLIED_VICTORY" => self.match_state.as_ref().is_some_and(|state| {
+                state
+                    .result
+                    .as_ref()
+                    .is_some_and(|r| e.player_named("<Local Player>").is_some_and(|p| r.winners.contains(&p)))
+            }),
+            "MULTIPLAYER_ALLIED_DEFEAT" => self
+                .match_state
+                .as_ref()
+                .is_some_and(|state| e.player_named("<Local Player>").is_some_and(|p| !state.alliance_alive(p))),
+            "MULTIPLAYER_PLAYER_DEFEAT" => self.match_state.as_ref().is_some_and(|state| {
+                e.player_named("<Local Player>")
+                    .is_some_and(|p| state.players.get(&p).is_some_and(|p| p.defeated) && state.alliance_alive(p))
+            }),
+            "SKIRMISH_UNOWNED_FACTION_UNIT_EXISTS" => compare(
+                self.objects
+                    .values()
+                    .filter(|o| o.owner == 0 && !o.dead && o.disabled.has(crate::disabled::DisabledReason::Unmanned))
+                    .count() as i32,
+                n(1),
+                n(2),
+            ),
             "START_POSITION_IS" => {
                 player(0).is_some_and(|p| e.players.iter().any(|x| x.player == p && x.start as i32 + 1 == n(1)))
             }
@@ -209,6 +354,99 @@ impl Simulation {
 
     pub(super) fn script_world_action(&mut self, e: &mut ScriptEngine, c: &Call) -> bool {
         match name_of(c) {
+            "TEAM_MERGE_INTO_TEAM" => {
+                if let Some(dest) = e.team_ids(param_str(c, 1)).first().copied() {
+                    for src in e.team_ids(param_str(c, 0)) {
+                        if src == dest {
+                            continue;
+                        }
+                        let units = std::mem::take(&mut e.teams.get_mut(&src).unwrap().members);
+                        e.teams.get_mut(&dest).unwrap().members.extend(units);
+                    }
+                }
+            }
+            "TEAM_MOVE_TOWARDS_NEAREST_OBJECT_TYPE" => {
+                if let Some(area) = self.script_area(e, param_str(c, 2)).cloned() {
+                    for team in e.team_ids(param_str(c, 0)) {
+                        let Some(first) = e.teams[&team].members.iter().find_map(|id| self.objects.get(id)) else {
+                            continue;
+                        };
+                        let at = first.position;
+                        let point = self
+                            .objects
+                            .values()
+                            .filter(|o| {
+                                !o.dead
+                                    && e.object_lists
+                                        .get(param_str(c, 1))
+                                        .map_or(o.template == param_str(c, 1), |list| list.contains(&o.template))
+                                    && Self::script_inside(&area, o.position)
+                            })
+                            .min_by(|a, b| {
+                                ih_math::length([a.position[0] - at[0], a.position[1] - at[1]])
+                                    .total_cmp(&ih_math::length([b.position[0] - at[0], b.position[1] - at[1]]))
+                            })
+                            .map(|o| [o.position[0], o.position[1]]);
+                        if let Some(point) = point {
+                            for unit in e.teams[&team].members.clone() {
+                                let _ = self.begin_move(unit, point, crate::ai::AiState::MoveTo, Default::default());
+                            }
+                        }
+                    }
+                }
+            }
+            "SKIRMISH_BUILD_BASE_DEFENSE_FRONT"
+            | "SKIRMISH_BUILD_BASE_DEFENSE_FLANK"
+            | "SKIRMISH_BUILD_STRUCTURE_FRONT"
+            | "SKIRMISH_BUILD_STRUCTURE_FLANK" => {
+                if let Some(player) = e.current.map(|s| e.sides[s].player) {
+                    self.request_perimeter_building(
+                        e,
+                        player,
+                        if name_of(c).contains("BASE_DEFENSE") { None } else { Some(param_str(c, 0)) },
+                        name_of(c).ends_with("FLANK"),
+                    );
+                }
+            }
+            "VICTORY" | "DEFEAT" | "LOCALDEFEAT" => self.notices.push(crate::notices::Notice::GameResult {
+                victory: name_of(c) == "VICTORY",
+                local_only: name_of(c) == "LOCALDEFEAT",
+            }),
+            "TEAM_EXECUTE_SEQUENTIAL_SCRIPT" | "TEAM_EXECUTE_SEQUENTIAL_SCRIPT_LOOPING" => {
+                for id in e.team_ids(param_str(c, 0)) {
+                    e.teams.get_mut(&id).unwrap().sequence = Some(super::sequential::Sequence {
+                        script: param_str(c, 1).to_string(),
+                        index: 0,
+                        waiting: false,
+                        repeats: if name_of(c).ends_with("LOOPING") { param_int(c, 2) - 1 } else { 0 },
+                    });
+                }
+            }
+            "TEAM_STOP_SEQUENTIAL_SCRIPT" => {
+                for id in e.team_ids(param_str(c, 0)) {
+                    e.teams.get_mut(&id).unwrap().sequence = None;
+                }
+            }
+            "SKIRMISH_MOVE_TO_APPROACH_PATH" | "SKIRMISH_FOLLOW_APPROACH_PATH" => {
+                for id in e.team_ids(param_str(c, 0)) {
+                    let points = self.script_approach_path(
+                        e,
+                        id,
+                        param_str(c, 1),
+                        name_of(c) == "SKIRMISH_FOLLOW_APPROACH_PATH",
+                    );
+                    if let Some((first, remaining)) = points.split_first() {
+                        for unit in e.teams[&id].members.clone() {
+                            let _ = self.begin_move(
+                                unit,
+                                *first,
+                                crate::ai::AiState::FollowPath,
+                                remaining.iter().copied().collect(),
+                            );
+                        }
+                    }
+                }
+            }
             "SET_ATTACK_PRIORITY_THING" => {
                 let units = e
                     .object_lists
@@ -321,10 +559,7 @@ impl Simulation {
             }
             "TEAM_AVAILABLE_FOR_RECRUITMENT" => {
                 for id in e.team_ids(param_str(c, 0)) {
-                    let name = e.teams[&id].prototype.clone();
-                    if let Some(p) = e.prototypes.get_mut(&name) {
-                        p.recruitable = param_int(c, 1) != 0;
-                    }
+                    e.teams.get_mut(&id).unwrap().recruitable = param_int(c, 1) != 0;
                 }
             }
             "AI_PLAYER_BUILD_UPGRADE" => {

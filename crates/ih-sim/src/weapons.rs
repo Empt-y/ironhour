@@ -458,17 +458,14 @@ impl Simulation {
     /// are enemies.
     pub fn relationship(&self, a: u32, b: u32) -> Relationship {
         let (Some(oa), Some(ob)) = (self.objects.get(&a), self.objects.get(&b)) else { return Relationship::Neutral };
-        if oa.owner == ob.owner {
-            Relationship::Allies
-        } else if oa.owner == 0 || ob.owner == 0 {
-            Relationship::Neutral
-        } else {
-            Relationship::Enemies
-        }
+        self.players_relationship(oa.owner, ob.owner)
     }
 
     /// The same rule between two players (`Player::getRelationship`).
     pub fn players_relationship(&self, a: u32, b: u32) -> Relationship {
+        if let Some(state) = &self.match_state {
+            return state.relationship(a, b);
+        }
         if a == b {
             Relationship::Allies
         } else if a == 0 || b == 0 {

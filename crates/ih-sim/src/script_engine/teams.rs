@@ -9,6 +9,7 @@ pub struct Prototype {
     pub condition: String,
     pub on_create: String,
     pub recruitable: bool,
+    pub hooks: Vec<String>,
 }
 #[derive(Clone, Debug, Default)]
 pub struct Team {
@@ -20,6 +21,11 @@ pub struct Team {
     pub ready: bool,
     pub hunt: bool,
     pub priority_set: String,
+    pub sequence: Option<super::sequential::Sequence>,
+    pub default_team: bool,
+    pub recruitable: bool,
+    pub hooks_done: BTreeSet<usize>,
+    pub areas: BTreeMap<(String, u8), (u8, u8)>,
 }
 impl ScriptEngine {
     pub(crate) fn hash_teams(&self, h: &mut crate::state_hash::StateHash) {
@@ -39,6 +45,10 @@ impl ScriptEngine {
             h.text(&p.condition);
             h.text(&p.on_create);
             h.u32(p.recruitable as u32);
+            h.u64(p.hooks.len() as u64);
+            for script in &p.hooks {
+                h.text(script);
+            }
             for (unit, min, max) in &p.units {
                 h.text(unit);
                 h.u32(*min);
@@ -52,6 +62,27 @@ impl ScriptEngine {
             h.u32(t.ready as u32);
             h.u32(t.hunt as u32);
             h.text(&t.priority_set);
+            h.u32(t.default_team as u32);
+            h.u32(t.recruitable as u32);
+            for hook in &t.hooks_done {
+                h.u64(*hook as u64);
+            }
+            h.u64(t.areas.len() as u64);
+            for ((name, mask), (previous, current)) in &t.areas {
+                h.text(name);
+                h.u32(*mask as u32);
+                h.u32(*previous as u32);
+                h.u32(*current as u32);
+            }
+            if let Some(s) = &t.sequence {
+                h.u32(1);
+                h.text(&s.script);
+                h.u64(s.index as u64);
+                h.u32(s.waiting as u32);
+                h.u32(s.repeats as u32);
+            } else {
+                h.u32(0);
+            }
             h.u64(t.members.len() as u64);
             for member in &t.members {
                 h.u32(*member);
@@ -116,6 +147,7 @@ impl ScriptEngine {
                         condition: q("teamProductionCondition"),
                         on_create: q("teamOnCreateScript"),
                         recruitable: dict.bool("teamIsAIRecruitable").unwrap_or(false),
+                        hooks: (0..16).map(|i| q(&format!("teamGenericScriptHook{i}"))).collect(),
                     },
                 );
             }
@@ -148,11 +180,29 @@ impl Simulation {
             .iter()
             .map(|(unit, min, max)| (unit.clone(), self.rng.integer((*min).min(*max) as i32, *max as i32) as u32))
             .collect();
-        e.teams
-            .insert(e.next_team, Team { prototype: name.to_string(), player: p.player, wanted, ..Default::default() });
+        e.teams.insert(
+            e.next_team,
+            Team {
+                prototype: name.to_string(),
+                player: p.player,
+                wanted,
+                recruitable: p.recruitable,
+                ..Default::default()
+            },
+        );
     }
 
     pub(super) fn update_script_teams(&mut self, e: &mut ScriptEngine) {
+        let assigned: BTreeSet<_> =
+            e.teams.values().filter(|t| !t.default_team).flat_map(|t| t.members.iter().copied()).collect();
+        for t in e.teams.values_mut().filter(|t| t.default_team) {
+            t.members = self
+                .objects
+                .values()
+                .filter(|o| o.owner == t.player && !o.dead && !assigned.contains(&o.id))
+                .map(|o| o.id)
+                .collect();
+        }
         for team in e.teams.values_mut() {
             team.members.retain(|id| self.objects.get(id).is_some_and(|o| !o.dead));
             team.pending.retain(|(factory, production), _| {
@@ -161,6 +211,8 @@ impl Simulation {
                 })
             });
         }
+        self.run_generic_team_scripts(e);
+        self.run_team_sequences(e);
         if !self.frame.is_multiple_of(30) {
             return;
         }
@@ -237,13 +289,24 @@ impl Simulation {
                                 && !o.dead
                                 && !o.ai.active()
                                 && o.dozer.as_ref().is_none_or(|d| {
-                                    d.primary == crate::construction::Primary::Idle && d.worker != Some(true)
+                                    d.primary == crate::construction::Primary::Idle
+                                        && d.worker != Some(true)
+                                        && d.tasks.iter().all(|task| task.target.is_none())
                                 })
                                 && o.template == *unit
-                                && !e.teams.values().any(|t| t.members.contains(&o.id))
+                                && e.teams.values().filter(|t| t.members.contains(&o.id)).all(|t| {
+                                    t.default_team
+                                        || (t.recruitable
+                                            && e.prototypes.get(&t.prototype).is_some_and(|p| {
+                                                p.priority < e.prototypes.get(&team.prototype).map_or(0, |p| p.priority)
+                                            }))
+                                })
                         })
                         .map(|o| o.id);
                     if let Some(unit) = recruited {
+                        for t in e.teams.values_mut() {
+                            t.members.remove(&unit);
+                        }
                         team.members.insert(unit);
                     } else if let Some(factory) = self
                         .objects
@@ -293,6 +356,9 @@ impl Simulation {
                         .filter(|o| {
                             o.owner != team.player
                                 && o.owner != 0
+                                && self.players_relationship(team.player, o.owner)
+                                    == crate::weapons::Relationship::Enemies
+                                && self.can_attack(unit, o.id, false).is_some()
                                 && e.players.iter().any(|p| p.player == o.owner)
                                 && !o.dead
                                 && self.templates.objects[&o.template].has_kind("SELECTABLE")
@@ -330,5 +396,29 @@ impl Simulation {
             team.members.insert(unit);
             team.pending.remove(&(factory, production));
         }
+    }
+
+    fn run_generic_team_scripts(&mut self, e: &mut ScriptEngine) {
+        let ids: Vec<_> = e.teams.iter().filter(|(_, t)| t.ready && !t.members.is_empty()).map(|(id, _)| *id).collect();
+        for id in ids {
+            let Some(proto) = e.prototypes.get(&e.teams[&id].prototype).cloned() else { continue };
+            e.current = e.sides.iter().position(|s| s.player == e.teams[&id].player);
+            e.current_team = Some(id);
+            for (index, name) in proto.hooks.iter().enumerate() {
+                if name.is_empty() || e.teams[&id].hooks_done.contains(&index) {
+                    continue;
+                }
+                let Some(r) = e.find_script(name) else { continue };
+                let script = e.get(r).script.clone();
+                if self.evaluate_conditions(e, &script) {
+                    if script.one_shot {
+                        e.teams.get_mut(&id).unwrap().hooks_done.insert(index);
+                    }
+                    self.execute_actions(e, &script.actions);
+                }
+            }
+        }
+        e.current = None;
+        e.current_team = None;
     }
 }

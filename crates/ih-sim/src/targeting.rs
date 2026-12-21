@@ -49,6 +49,7 @@ pub struct AiData {
     pub guard_return_scan: u32,
     pub attack_uses_los: bool,
     pub attack_ignore_insignificant: bool,
+    pub supply_safe_radius: f32,
 }
 impl Default for AiData {
     fn default() -> Self {
@@ -61,6 +62,7 @@ impl Default for AiData {
             guard_return_scan: 30,
             attack_uses_los: true,
             attack_ignore_insignificant: false,
+            supply_safe_radius: 0.0,
         }
     }
 }

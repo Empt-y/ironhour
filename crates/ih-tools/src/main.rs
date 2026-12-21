@@ -173,6 +173,12 @@ enum Cmd {
         /// Dump assigned script definitions and parameter values before running.
         #[arg(long)]
         dump: bool,
+        /// Give the other slot an AI faction too, for complete-match verification.
+        #[arg(long)]
+        opponent: Option<String>,
+        /// Fail unless the match reaches a victory/draw before the frame limit.
+        #[arg(long)]
+        require_result: bool,
     },
     /// Read map files: describe one (name or path) or scan every map.
     Maps {
@@ -707,7 +713,7 @@ fn main() -> Result<()> {
         }
         Cmd::Models { name } => models(&mount(&cli)?, name.as_deref())?,
         Cmd::Wnd { name } => wnd(&mount(&cli)?, name.as_deref())?,
-        Cmd::SkirmishScripts { map, faction, difficulty, frames, dump } => {
+        Cmd::SkirmishScripts { map, faction, difficulty, frames, dump, opponent, require_result } => {
             use ih_sim::script_engine::{Difficulty, ScriptEngine, SkirmishPlayer, skirmish_sides};
             let vfs = mount(&cli)?;
             let language = Installs::locate().language;
@@ -733,7 +739,14 @@ fn main() -> Result<()> {
             let civilian = players_list.iter().position(|p| p == "PlyrCivilian").unwrap_or(1) as u32;
             let base = players_list.len() as u32;
             let players = [
-                SkirmishPlayer { player: base, side: "America".into(), start: 0, ai: None, name: "player0".into() },
+                SkirmishPlayer {
+                    player: base,
+                    side: side_of(opponent.as_deref().unwrap_or("FactionAmerica"))
+                        .context("invalid opponent faction")?,
+                    start: 0,
+                    ai: opponent.as_ref().map(|_| difficulty),
+                    name: "player0".into(),
+                },
                 SkirmishPlayer {
                     player: base + 1,
                     side: ai_side.clone(),
@@ -768,12 +781,24 @@ fn main() -> Result<()> {
             let mut sim = ih_sim::Simulation::new(std::sync::Arc::new(parsed), templates, 1);
             sim.load_map_objects()?;
             sim.spawn_skirmish_armies(&defs, &players, 10000)?;
+            sim.configure_match(players.iter().map(|p| (p.player, None)));
             let mut engine = ScriptEngine::new(sides).with_players(players.to_vec());
             engine.configure_teams(&sim.map, scb.as_ref(), &side_of);
             sim.start_scripts(engine);
             sim.configure_script_bases(&defs);
             for _ in 0..*frames {
                 sim.step();
+                if sim.frame.is_multiple_of(1800) {
+                    println!(
+                        "progress frame {}: units {}, money {:?}",
+                        sim.frame,
+                        sim.objects.values().filter(|o| !o.dead && players.iter().any(|p| p.player == o.owner)).count(),
+                        players.iter().map(|p| (p.player, sim.money(p.player))).collect::<Vec<_>>()
+                    );
+                }
+                if sim.match_state.as_ref().is_some_and(|state| state.result.is_some()) {
+                    break;
+                }
             }
             let e = sim.script_engine.as_ref().unwrap();
             for player in &players {
@@ -824,7 +849,8 @@ fn main() -> Result<()> {
                 })
                 .sum();
             println!(
-                "after {frames} frames: {} counters, {} flags ({} set), {active} active scripts",
+                "after {} frames: {} counters, {} flags ({} set), {active} active scripts",
+                sim.frame,
                 e.counters.len(),
                 e.flags.len(),
                 e.flags.values().filter(|f| **f).count()
@@ -835,6 +861,11 @@ fn main() -> Result<()> {
             for (n, c) in u {
                 println!("  {n}: {c}");
             }
+            println!("match result: {:?}", sim.match_state.as_ref().and_then(|state| state.result.as_ref()));
+            anyhow::ensure!(
+                !*require_result || sim.match_state.as_ref().is_some_and(|state| state.result.is_some()),
+                "no result within {frames} frames"
+            );
         }
         Cmd::Scripts { source, all } => scripts(&mount(&cli)?, source.as_deref(), *all)?,
         Cmd::Shell { clicks, out, width, height } => {

@@ -389,6 +389,7 @@ pub struct Simulation {
     pub notices: Vec<crate::notices::Notice>,
     /// The map and skirmish scripts (`script_engine`).
     pub script_engine: Option<crate::script_engine::ScriptEngine>,
+    pub match_state: Option<crate::match_state::MatchState>,
 }
 impl Simulation {
     pub fn new(map: Arc<Map>, templates: Arc<Templates>, seed: u32) -> Self {
@@ -514,6 +515,7 @@ impl Simulation {
             fx_events: Vec::new(),
             notices: Vec::new(),
             script_engine: None,
+            match_state: None,
         }
     }
     pub fn spawn(&mut self, name: &str, p: [f32; 2], owner: u32) -> Result<u32, SimError> {
@@ -1338,6 +1340,7 @@ impl Simulation {
             }
         }
         // TheScriptEngine->UPDATE() runs before the objects.
+        self.update_match();
         self.update_scripts();
         self.halt_all_docks();
         self.wake_forced();
@@ -2527,12 +2530,29 @@ impl Simulation {
         }
         if let Some(e) = &self.script_engine {
             e.hash_teams(&mut h);
+            for (player, enemy) in &e.enemies {
+                h.u32(*player);
+                h.u32(*enemy);
+            }
+            h.u64(self.map.waypoint_links.len() as u64);
+            for [a, b] in &self.map.waypoint_links {
+                h.u32(*a as u32);
+                h.u32(*b as u32);
+            }
             for (player, base) in &e.bases {
                 h.u32(*player);
                 h.u32(base.enabled as u32);
                 h.u32(base.units as u32);
                 h.u32(base.next_frame);
                 h.u32(base.gatherers);
+                for v in base.center {
+                    h.float(v);
+                }
+                h.float(base.radius);
+                h.text(&base.defense);
+                h.float(base.defense_extra);
+                h.u32(base.front_count);
+                h.u32(base.flank_count);
                 h.u64(base.buildings.len() as u64);
                 for b in &base.buildings {
                     h.text(&b.template);
@@ -2588,6 +2608,9 @@ impl Simulation {
                     h.u32(sc.next_frame);
                 }
             }
+        }
+        if let Some(state) = &self.match_state {
+            state.hash(&mut h);
         }
         h.u64(self.crushed.len() as u64);
         for (f, v, c) in &self.crushed {

@@ -19,6 +19,7 @@ use crate::Simulation;
 use ih_formats::scripts::{Call, Script, ScriptList};
 use std::collections::{BTreeMap, BTreeSet};
 pub mod building;
+mod sequential;
 pub mod teams;
 mod world;
 
@@ -88,6 +89,7 @@ pub struct ScriptEngine {
     pub next_team: u32,
     pub current_team: Option<u32>,
     pub attack_priorities: BTreeMap<String, BTreeMap<String, i32>>,
+    pub enemies: BTreeMap<u32, u32>,
     /// The side whose scripts are running (`m_currentPlayer`).
     current: Option<usize>,
 }
@@ -147,9 +149,14 @@ impl ScriptEngine {
     fn player_named(&self, name: &str) -> Option<u32> {
         match name {
             "<This Player>" => self.current.map(|s| self.sides[s].player),
-            "<Local Player>" => self.players.iter().find(|p| p.ai.is_none()).map(|p| p.player),
+            "<Local Player>" => {
+                self.players.iter().find(|p| p.ai.is_none()).or_else(|| self.players.first()).map(|p| p.player)
+            }
             "<This Player's Enemy>" => {
                 let current = self.current.map(|s| self.sides[s].player)?;
+                if let Some(enemy) = self.enemies.get(&current) {
+                    return Some(*enemy);
+                }
                 self.players.iter().find(|p| p.player != current).map(|p| p.player)
             }
             _ => self.player_names.get(name).copied(),
@@ -201,6 +208,22 @@ impl Simulation {
         for (id, name) in crate::map_objects::players(&self.map).into_iter().enumerate() {
             engine.player_names.insert(name, id as u32);
         }
+        for (name, proto) in &engine.prototypes {
+            if proto.units.is_empty() && name.starts_with("team") {
+                engine.next_team += 1;
+                engine.teams.insert(
+                    engine.next_team,
+                    teams::Team {
+                        prototype: name.clone(),
+                        player: proto.player,
+                        ready: true,
+                        default_team: true,
+                        recruitable: true,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
         for r in engine.scripts() {
             let delay = engine.get(r).script.delay_seconds;
             engine.get_mut(r).next_frame = if delay > 0 { self.rng.integer(0, 2 * 30) as u32 } else { 0 };
@@ -211,11 +234,51 @@ impl Simulation {
     /// `ScriptEngine::update`.
     pub(crate) fn update_scripts(&mut self) {
         let Some(mut engine) = self.script_engine.take() else { return };
+        for player in &engine.players {
+            if let Some(enemy) = engine.enemies.get(&player.player)
+                && self.match_state.as_ref().is_none_or(|s| s.players.get(enemy).is_none_or(|p| !p.defeated))
+                && self
+                    .objects
+                    .values()
+                    .any(|o| o.owner == *enemy && !o.dead && self.templates.objects[&o.template].has_kind("STRUCTURE"))
+                && self.objects.values().any(|o| o.owner == *enemy && !o.dead && o.dozer.is_some())
+            {
+                continue;
+            }
+            let origin = self
+                .objects
+                .values()
+                .find(|o| o.owner == player.player && self.templates.objects[&o.template].has_kind("COMMANDCENTER"))
+                .map_or([0.0; 3], |o| o.position);
+            let enemy = engine
+                .players
+                .iter()
+                .filter(|p| {
+                    p.player != player.player
+                        && self.players_relationship(player.player, p.player) == crate::weapons::Relationship::Enemies
+                })
+                .filter_map(|p| {
+                    self.objects
+                        .values()
+                        .find(|o| {
+                            o.owner == p.player && !o.dead && self.templates.objects[&o.template].has_kind("STRUCTURE")
+                        })
+                        .map(|o| (p.player, (o.position[0] - origin[0]).powi(2) + (o.position[1] - origin[1]).powi(2)))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
+                .map(|p| p.0);
+            if let Some(enemy) = enemy {
+                engine.enemies.insert(player.player, enemy);
+            } else {
+                engine.enemies.remove(&player.player);
+            }
+        }
         for c in engine.counters.values_mut() {
             if c.timer && c.value >= 0 {
                 c.value -= 1;
             }
         }
+        self.refresh_script_team_areas(&mut engine);
         for si in 0..engine.sides.len() {
             engine.current = Some(si);
             for i in 0..engine.sides[si].scripts.len() {
