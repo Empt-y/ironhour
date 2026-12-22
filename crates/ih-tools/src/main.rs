@@ -786,8 +786,12 @@ fn main() -> Result<()> {
             engine.configure_teams(&sim.map, scb.as_ref(), &side_of);
             sim.start_scripts(engine);
             sim.configure_script_bases(&defs);
+            let mut refused = std::collections::BTreeMap::<String, u32>::new();
             for _ in 0..*frames {
                 sim.step();
+                for event in sim.events.drain(..).filter(|e| e.starts_with("AI player")) {
+                    *refused.entry(event).or_default() += 1;
+                }
                 if sim.frame.is_multiple_of(1800) {
                     println!(
                         "progress frame {}: units {}, money {:?}",
@@ -815,10 +819,10 @@ fn main() -> Result<()> {
                     "AI base {player}: {} entries, {} built/constructing, {} priority; enabled {}",
                     base.buildings.len(),
                     base.buildings.iter().filter(|b| b.object.is_some()).count(),
-                    base.buildings.iter().filter(|b| b.priority).count(),
+                    base.buildings.iter().filter(|b| b.priority && b.object.is_none()).count(),
                     base.enabled
                 );
-                for b in base.buildings.iter().filter(|b| b.priority) {
+                for b in base.buildings.iter().filter(|b| b.priority && b.object.is_none()) {
                     let builders: Vec<_> = sim
                         .objects
                         .values()
@@ -835,6 +839,22 @@ fn main() -> Result<()> {
                         })
                         .collect();
                     println!("pending {} at {:?}: {builders:?}", b.template, b.position);
+                }
+                for o in sim.objects.values().filter(|o| o.owner == *player && !o.dead && o.dozer.is_some()) {
+                    let d = o.dozer.as_ref().unwrap();
+                    println!(
+                        "builder {} ({}) at {:?}: {:?}, {:?}, tasks {:?}, docks {:?}, goal {:?}, action {:?}, truck {:?}",
+                        o.id,
+                        o.template,
+                        o.position,
+                        o.ai.state,
+                        d.primary,
+                        d.tasks.iter().map(|t| t.target).collect::<Vec<_>>(),
+                        d.tasks[0].dock,
+                        d.goal_position,
+                        d.action,
+                        o.truck.as_ref().map(|t| t.force_wanting)
+                    );
                 }
             }
             let active: usize = e
@@ -860,6 +880,15 @@ fn main() -> Result<()> {
             println!("{} unported conditions and actions met:", u.len());
             for (n, c) in u {
                 println!("  {n}: {c}");
+            }
+            for o in sim.objects.values().filter(|o| !o.dead && o.target.is_some() && o.speed.abs() < 0.02) {
+                println!(
+                    "halted {} ({}, player {}) at {:?}: {:?} to {:?}, blocked by {:?} for {} frames",
+                    o.id, o.template, o.owner, o.position, o.ai.state, o.target, o.blocked_by, o.blocked_frames
+                );
+            }
+            for (event, count) in &refused {
+                println!("refused {count}x: {event}");
             }
             println!("match result: {:?}", sim.match_state.as_ref().and_then(|state| state.result.as_ref()));
             anyhow::ensure!(

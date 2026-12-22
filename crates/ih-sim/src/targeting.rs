@@ -44,12 +44,32 @@ pub struct AiData {
     pub force_idle_frames: u32,
     pub guard_inner_human: f32,
     pub guard_outer_human: f32,
+    pub guard_inner_ai: f32,
+    pub guard_outer_ai: f32,
+    /// Vision of alert and aggressive computer units (`AlertRangeModifier`, `AggressiveRangeModifier`).
+    pub alert_range: f32,
+    pub aggressive_range: f32,
+    pub attack_priority_distance: f32,
+    pub max_recruit_distance: f32,
+    /// `TeamResourcesToStart`: the share of a team's cost needed to begin it.
+    pub team_resources: f32,
+    pub team_frames: f32,
+    pub teams_poor_rate: f32,
+    pub teams_wealthy_rate: f32,
     pub guard_chase_frames: u32,
     pub guard_scan: u32,
     pub guard_return_scan: u32,
     pub attack_uses_los: bool,
     pub attack_ignore_insignificant: bool,
     pub supply_safe_radius: f32,
+    /// `RebuildDelayTimeSeconds`, in frames.
+    pub rebuild_delay: u32,
+    /// `StructureSeconds`, in frames, with its `Poor` and `Wealthy` rates.
+    pub structure_frames: f32,
+    pub poor: u32,
+    pub wealthy: u32,
+    pub structures_poor_rate: f32,
+    pub structures_wealthy_rate: f32,
 }
 impl Default for AiData {
     fn default() -> Self {
@@ -57,12 +77,28 @@ impl Default for AiData {
             force_idle_frames: 1,
             guard_inner_human: 0.0,
             guard_outer_human: 0.0,
+            guard_inner_ai: 0.0,
+            guard_outer_ai: 0.0,
+            alert_range: 1.0,
+            aggressive_range: 1.0,
+            attack_priority_distance: 100.0,
+            max_recruit_distance: 0.0,
+            team_resources: 0.0,
+            team_frames: 0.0,
+            teams_poor_rate: 1.0,
+            teams_wealthy_rate: 1.0,
             guard_chase_frames: 0,
             guard_scan: 15,
             guard_return_scan: 30,
             attack_uses_los: true,
             attack_ignore_insignificant: false,
             supply_safe_radius: 0.0,
+            rebuild_delay: 0,
+            structure_frames: 0.0,
+            poor: 0,
+            wealthy: u32::MAX,
+            structures_poor_rate: 1.0,
+            structures_wealthy_rate: 1.0,
         }
     }
 }
@@ -169,13 +205,26 @@ impl Simulation {
         None
     }
 
-    /// `getAdjustedVisionRangeForObject(OWNERTYPE | MOOD [| GUARDINNER])` for a
-    /// human player's unit.
+    /// `getAdjustedVisionRangeForObject(OWNERTYPE | MOOD [| GUARDINNER])`.
     pub(crate) fn adjusted_vision(&self, id: u32, inner: bool) -> f32 {
         let t = &self.templates.objects[&self.objects[&id].template];
         let range = t.number("VisionRange", 0.0);
         let d = &self.templates.ai;
-        range * if inner { d.guard_inner_human } else { d.guard_outer_human }
+        let ai = self.ai_players.contains(&self.objects[&id].owner);
+        range
+            * match (ai, inner) {
+                (true, true) => d.guard_inner_ai,
+                (true, false) => d.guard_outer_ai,
+                (false, true) => d.guard_inner_human,
+                (false, false) => d.guard_outer_human,
+            }
+            * match self.objects[&id].ai.attitude {
+                _ if !ai => 1.0,
+                -2 => 0.0,
+                1 => d.alert_range,
+                2 => d.aggressive_range,
+                _ => 1.0,
+            }
     }
 
     /// `AI::findClosestEnemy` (`CAN_ATTACK`, `WITHIN_ATTACK_RANGE` for human
@@ -185,6 +234,8 @@ impl Simulation {
         if !self.able_to_attack(id) {
             return None;
         }
+        // Computer players see through the fog and may chase, so they skip both filters.
+        let ai = self.ai_players.contains(&self.objects[&id].owner);
         let candidates: Vec<u32> = self.objects.keys().copied().filter(|o| *o != id).collect();
         let mut best: Option<(f32, u32)> = None;
         for other in candidates {
@@ -199,7 +250,7 @@ impl Simulation {
             }
             // FreeOfFog: a human player's units only pick targets they can see.
             let me = self.objects[&id].owner;
-            if self.shrouded_status(other, me) != crate::shroud::Visibility::Clear {
+            if !ai && self.shrouded_status(other, me) != crate::shroud::Visibility::Clear {
                 continue;
             }
             let d2 = self.attack_distance_sqr(id, None, Some(other), o.position);
@@ -218,7 +269,7 @@ impl Simulation {
                 self.objects[&id].weapon_set.weapons[i].is_some()
                     && self.within_attack_range(id, i, from, Some(other), self.objects[&other].position)
             });
-            if !in_range {
+            if !ai && !in_range {
                 continue;
             }
             if self.can_attack(id, other, false).is_none() {
@@ -303,6 +354,16 @@ impl Simulation {
         let idle = &mut self.objects.get_mut(&id).unwrap().ai.idle;
         idle.next_mood_check = next;
         idle.randomly_offset = false;
+        let o = &self.objects[&id];
+        if o.ai.attitude == -1 && self.ai_players.contains(&o.owner) {
+            // A passive unit only answers whoever hurt it last.
+            let last = o.health.as_ref().and_then(|h| h.last_damage)?;
+            return (last.damage_type != crate::body::DAMAGE_HEALING
+                && self.objects.contains_key(&last.source)
+                && self.relationship(id, last.source) == Relationship::Enemies
+                && self.can_attack(id, last.source, false).is_some())
+            .then_some(last.source);
+        }
         let range = self.adjusted_vision(id, false);
         if range <= 0.0 {
             return None;

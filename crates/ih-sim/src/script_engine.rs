@@ -87,6 +87,10 @@ pub struct ScriptEngine {
     pub prototypes: BTreeMap<String, teams::Prototype>,
     pub teams: BTreeMap<u32, teams::Team>,
     pub next_team: u32,
+    /// `m_teamBuildQueue` and `m_teamReadyQueue` of every AI player.
+    pub build_queue: Vec<teams::TeamInQueue>,
+    pub ready_queue: Vec<teams::TeamInQueue>,
+    pub builders: BTreeMap<u32, teams::Builder>,
     pub current_team: Option<u32>,
     pub attack_priorities: BTreeMap<String, BTreeMap<String, i32>>,
     pub enemies: BTreeMap<u32, u32>,
@@ -205,6 +209,7 @@ impl Simulation {
     /// frame in the first two seconds, drawn in side and script order.
     pub fn start_scripts(&mut self, engine: ScriptEngine) {
         let mut engine = engine;
+        self.ai_players = engine.players.iter().filter(|p| p.ai.is_some()).map(|p| p.player).collect();
         for (id, name) in crate::map_objects::players(&self.map).into_iter().enumerate() {
             engine.player_names.insert(name, id as u32);
         }
@@ -216,6 +221,7 @@ impl Simulation {
                     teams::Team {
                         prototype: name.clone(),
                         player: proto.player,
+                        attitude: proto.attitude,
                         ready: true,
                         default_team: true,
                         recruitable: true,
@@ -341,6 +347,24 @@ impl Simulation {
         }
     }
 
+    /// `callSubroutine` and `runScript`: a subroutine group or script by name.
+    fn call_subroutine(&mut self, engine: &mut ScriptEngine, name: &str) {
+        if let Some((si, gi)) = engine.find_group(name) {
+            let g = &engine.sides[si].groups[gi];
+            if g.subroutine && g.active {
+                for i in 0..g.scripts.len() {
+                    if !engine.sides[si].groups[gi].scripts[i].script.subroutine {
+                        self.execute_script(engine, (si, Some(gi), i));
+                    }
+                }
+            }
+        } else if let Some(r) = engine.find_script(name)
+            && engine.get(r).script.subroutine
+        {
+            self.execute_script(engine, r);
+        }
+    }
+
     /// `evaluateConditions`: any OR term whose conditions all hold.
     fn evaluate_conditions(&mut self, engine: &mut ScriptEngine, script: &Script) -> bool {
         script
@@ -442,20 +466,7 @@ impl Simulation {
                 }
                 "CALL_SUBROUTINE" => {
                     let n = param_str(a, 0).to_string();
-                    if let Some((si, gi)) = engine.find_group(&n) {
-                        let g = &engine.sides[si].groups[gi];
-                        if g.subroutine && g.active {
-                            for i in 0..g.scripts.len() {
-                                if !engine.sides[si].groups[gi].scripts[i].script.subroutine {
-                                    self.execute_script(engine, (si, Some(gi), i));
-                                }
-                            }
-                        }
-                    } else if let Some(r) = engine.find_script(&n)
-                        && engine.get(r).script.subroutine
-                    {
-                        self.execute_script(engine, r);
-                    }
+                    self.call_subroutine(engine, &n);
                 }
                 other => {
                     *engine

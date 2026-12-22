@@ -124,6 +124,7 @@ pub enum LegalBuild {
     NotFlatEnough,
     ObjectsInTheWay,
     NoClearPath,
+    TooCloseToSupplies,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,14 +255,31 @@ impl Simulation {
 
     /// `isLocationLegalToBuild` with terrain, clear path and object overlap checks.
     pub fn location_legal_to_build(&self, name: &str, p: [f32; 2], angle: f32, builder: Option<u32>) -> LegalBuild {
+        let ai = builder.is_some_and(|b| self.ai_players.contains(&self.objects[&b].owner));
+        self.location_legal(name, p, angle, builder, ai)
+    }
+
+    /// The same for a skirmish AI player (`ai`), which keeps more room around its
+    /// buildings; it may ask without a builder.
+    pub(crate) fn location_legal(
+        &self,
+        name: &str,
+        p: [f32; 2],
+        angle: f32,
+        builder: Option<u32>,
+        ai: bool,
+    ) -> LegalBuild {
         let (w, h) = (self.map.width as f32 * CELL, self.map.height as f32 * CELL);
         if p[0] < 0.0 || p[1] < 0.0 || p[0] >= w || p[1] >= h {
             return LegalBuild::RestrictedTerrain;
         }
         let at = [p[0], p[1], self.map.ground_height(p[0], p[1])];
-        let code = self.location_clear_of_objects(name, at, angle, builder);
+        let code = self.location_clear_of_objects(name, at, angle, builder, ai);
         if code != LegalBuild::Ok {
             return code;
+        }
+        if self.too_close_to_supplies(name, at, angle) {
+            return LegalBuild::TooCloseToSupplies;
         }
         if let Some(b) = builder
             && !self.templates.objects[&self.objects[&b].template].has_kind("IMMOBILE")
@@ -292,8 +310,53 @@ impl Simulation {
         LegalBuild::Ok
     }
 
+    /// `CANNOT_BUILD_NEAR_SUPPLIES`: the building would touch a supply source
+    /// grown by `SupplyBuildBorder`.
+    fn too_close_to_supplies(&self, name: &str, p: [f32; 3], angle: f32) -> bool {
+        let border = self.templates.build.supply_border;
+        if border <= 0.0 || !self.templates.objects[name].has_kind("CANNOT_BUILD_NEAR_SUPPLIES") {
+            return false;
+        }
+        let shape = self.template_collider(name, p, angle);
+        let reach = shape.radius + border * 2.0 + self.collision_radius_bound;
+        self.partition.candidates([p[0], p[1]], reach, reach).into_iter().any(|id| {
+            let o = &self.objects[&id];
+            if o.dead || !self.templates.objects[&o.template].has_kind("SUPPLY_SOURCE") {
+                return false;
+            }
+            let c = Collider::object(o);
+            let grown = Collider { major: c.major + border, minor: c.minor + border, radius: c.radius + border, ..c };
+            crate::traffic::shapes_touch(&shape, &grown, 0.0)
+        })
+    }
+
+    /// `isLocationLegalToBuild(NO_ENEMY_OBJECT_OVERLAP)`: nothing hostile (or
+    /// disabled) stands here, and the place is on the map.
+    pub(crate) fn location_clear_of_enemies(&self, name: &str, p: [f32; 2], angle: f32, builder: u32) -> bool {
+        let (w, h) = (self.map.width as f32 * CELL, self.map.height as f32 * CELL);
+        if p[0] < 0.0 || p[1] < 0.0 || p[0] >= w || p[1] >= h {
+            return false;
+        }
+        let shape = self.template_collider(name, [p[0], p[1], self.map.ground_height(p[0], p[1])], angle);
+        self.overlapping(&shape).into_iter().all(|them| {
+            let t = &self.templates.objects[&self.objects[&them].template];
+            if self.removable(them) || t.has_kind("MINE") || t.has_kind("INERT") {
+                return true;
+            }
+            let enemy = self.relationship(builder, them) == crate::weapons::Relationship::Enemies;
+            !enemy && (t.has_kind("IMMOBILE") || !self.objects[&them].disabled.any())
+        })
+    }
+
     /// `isLocationClearOfObjects` (no stealth options).
-    fn location_clear_of_objects(&self, name: &str, p: [f32; 3], angle: f32, builder: Option<u32>) -> LegalBuild {
+    fn location_clear_of_objects(
+        &self,
+        name: &str,
+        p: [f32; 3],
+        angle: f32,
+        builder: Option<u32>,
+        ai: bool,
+    ) -> LegalBuild {
         use crate::weapons::Relationship::*;
         let shape = self.template_collider(name, p, angle);
         for them in self.overlapping(&shape) {
@@ -309,8 +372,14 @@ impl Simulation {
         // Structures nearby, with their factory exit lanes and extra bib widths.
         let t = &self.templates.objects[name];
         let range = 2.0 * (shape.major + shape.minor);
-        let exit_width = t.number("FactoryExitWidth", 0.0);
-        let my_extra = t.number("FactoryExtraBibWidth", 0.0);
+        let mut exit_width = t.number("FactoryExitWidth", 0.0);
+        let mut my_extra = t.number("FactoryExtraBibWidth", 0.0);
+        // "Skirmish ai adds a little extra around the edges so it doesn't build
+        // itself into a corner."
+        if ai && my_extra < 3.0 * CELL {
+            my_extra = 3.0 * CELL;
+            exit_width = (exit_width - my_extra).max(0.0);
+        }
         let bounds = |c: &Collider, extra: f32, minor_extra: f32| {
             if c.geom == Geom::Box {
                 Collider { major: c.major + extra, minor: c.minor + minor_extra, ..*c }
@@ -432,7 +501,7 @@ impl Simulation {
             }
         }
         // moveObjectsForConstruction: a human player's build fails on anything unmovable.
-        if !self.move_objects_for_construction(what, at, angle, player) {
+        if !self.move_objects_for_construction(what, at, angle, player) && !self.ai_players.contains(&player) {
             return fail("ObjectsInTheWay");
         }
         // aiIdle, then DozerAIUpdate::construct.
@@ -490,14 +559,16 @@ impl Simulation {
     /// `DozerAIUpdate::construct` (not a rebuild).
     fn construct(&mut self, dozer: u32, what: &str, p: [f32; 2], angle: f32) -> Result<u32, SimError> {
         let fail = |why: String| Err(SimError(format!("object {dozer} cannot build {what}: {why}")));
+        // "Just build it. The ai will validate, or cheat."
+        let ai = self.ai_players.contains(&self.objects[&dozer].owner);
         let can = self.can_make_unit(dozer, what);
-        if can != crate::production::CanMake::Ok {
+        if !ai && can != crate::production::CanMake::Ok {
             if can == crate::production::CanMake::NoMoney {
                 self.notices.push(crate::notices::Notice::InsufficientFunds { player: self.objects[&dozer].owner });
             }
             return fail(format!("{can:?}"));
         }
-        let legal = self.location_legal_to_build(what, p, angle, Some(dozer));
+        let legal = if ai { LegalBuild::Ok } else { self.location_legal_to_build(what, p, angle, Some(dozer)) };
         if legal != LegalBuild::Ok {
             return fail(format!("{legal:?}"));
         }
@@ -1054,6 +1125,7 @@ impl Simulation {
         self.remove_from_pathfind_map(goal);
         self.add_to_pathfind_map(goal);
         self.update_upgrade_modules(goal);
+        self.script_base_ready(owner);
         let end = self.dozer(id).tasks[task].dock[2].unwrap_or(self.objects[&id].position);
         let mut to = [end[0], end[1]];
         let layer = self.grid.destination(&self.map, to).layer;

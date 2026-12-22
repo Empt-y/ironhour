@@ -264,7 +264,7 @@ impl Simulation {
             (Sub::Aim, _) => None,
             (Sub::Fire, _) => Some(Sub::Aim),
             // CHASE is a FailureState for immobile objects.
-            (Sub::Chase, _) if immobile => None,
+            (Sub::Chase, _) if immobile || self.objects[&id].contained_by.is_some() => None,
             (Sub::Chase, _) => Some(Sub::Approach),
             (Sub::Approach, Ret::Success) => Some(Sub::Aim),
             (Sub::Approach, _) => None,
@@ -395,16 +395,32 @@ impl Simulation {
         if m.victim.is_some() && self.in_range(id, &m) {
             return Ret::Success;
         }
+        // A passenger cannot close in.
+        if self.objects[&id].contained_by.is_some() {
+            return Ret::Failure;
+        }
         // A human player's unit does not chase a target it picked itself
-        // (`isAllowedToChase` is off) unless its weapon is a contact weapon.
+        // (`isAllowedToChase` is off) unless its weapon is a contact weapon. A
+        // computer player's unit does, except aircraft unless it is hunting
+        // (hunting attacks clear `cmd_from_ai`).
         let o = &self.objects[&id];
         let cur = o.weapon_set.current as usize;
         let contact = o.weapon_set.weapons[cur]
             .as_ref()
             .and_then(|w| self.templates.weapons.get(&w.template))
             .is_some_and(|w| w.is_contact());
-        if m.victim.is_some() && o.ai.cmd_from_ai && !contact {
-            return Ret::Failure;
+        if let Some(v) = m.victim
+            && o.ai.cmd_from_ai
+        {
+            let refused = if self.ai_players.contains(&o.owner) {
+                self.templates.objects[&self.objects[&v].template].has_kind("AIRCRAFT")
+                    && self.significantly_above_terrain(v)
+            } else {
+                !contact
+            };
+            if refused {
+                return Ret::Failure;
+            }
         }
         m.prev_victim_pos = [0.0; 3];
         m.approach_frame = self.frame.wrapping_sub(MIN_RECOMPUTE_TIME);
@@ -468,7 +484,8 @@ impl Simulation {
 
     fn approach_update_internal(&mut self, id: u32) -> Ret {
         let m = self.machine(id);
-        if m.victim.is_some_and(|v| !self.objects.contains_key(&v)) {
+        // It boarded a container on the way: the approach is over.
+        if m.victim.is_some_and(|v| !self.objects.contains_key(&v)) || self.objects[&id].contained_by.is_some() {
             return Ret::Failure;
         }
         // A victim that stealthed can no longer be approached.

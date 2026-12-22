@@ -71,6 +71,21 @@ fn an_attack_fires_at_the_weapon_cadence_until_the_victim_dies() {
 }
 
 #[test]
+fn a_weapon_without_speed_never_lands() {
+    let mut defs = Definitions::default();
+    let ini = String::from_utf8_lossy(INI).replace("Weapon Gun\n", "Weapon Gun\nWeaponSpeed = 0\n");
+    defs.add_document(ih_ini::parse(ini.as_bytes()));
+    let mut s = Simulation::new(sim().map.clone(), Arc::new(Templates::from_definitions(&defs)), 1);
+    let a = s.spawn("Soldier", [100.0, 100.0], 1).unwrap();
+    let v = s.spawn("Soldier", [150.0, 100.0], 2).unwrap();
+    s.enqueue(1, Command::Attack { object: a, target: v }).unwrap();
+    for _ in 0..100 {
+        s.step();
+    }
+    assert_eq!(health(&s, v), 100.0);
+}
+
+#[test]
 fn clips_reload_after_their_last_shot() {
     let mut s = sim();
     let a = s.spawn("Gunner", [100.0, 100.0], 1).unwrap();

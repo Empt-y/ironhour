@@ -1,15 +1,56 @@
 //! Faction build plans from AI::parseSkirmishBuildList and AISkirmishPlayer.
 use super::*;
+use crate::navigation::CELL;
 
-#[derive(Clone, Debug)]
+/// `SUPPLY_CENTER_CLOSE_DIST`.
+const SUPPLY_CENTER_CLOSE: f32 = 20.0 * CELL;
+
+/// The AI's outward search around a place: the edges of growing squares, up to
+/// half `limit` away. `stride` 2 is the skirmish base spacing, with its
+/// original offsets. The original carries on past a hit on the first pair of
+/// edges and may lose it; this takes the first.
+fn widening_search(at: [f32; 2], limit: f32, stride: f32, legal: impl Fn([f32; 2]) -> bool) -> Option<[f32; 2]> {
+    let skirmish = stride > 1.0;
+    let mut size = 0.0;
+    while size < limit {
+        if skirmish {
+            size += 2.0 * CELL;
+        }
+        let offset = size / 2.0;
+        for vertical in [false, true] {
+            let mut along = -offset;
+            while along <= offset {
+                if skirmish {
+                    along += CELL;
+                }
+                for across in [-offset, size - offset] {
+                    let d = if vertical { [across, along] } else { [along, across] };
+                    let p = [at[0] + d[0], at[1] + d[1]];
+                    if legal(p) {
+                        return Some(p);
+                    }
+                }
+                along += CELL;
+            }
+        }
+        size += 2.0 * CELL;
+    }
+    None
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Building {
     pub template: String,
     pub position: [f32; 2],
     pub angle: f32,
     pub object: Option<u32>,
+    /// Asked for by a script. The original never clears this, so a lost building
+    /// is replaced however few `Rebuilds` it has: those limit automatic builds
+    /// only, which its skirmish AI never starts except for power.
     pub priority: bool,
     pub automatic: bool,
-    pub remaining: i32,
+    /// `m_objectTimestamp`: when the building was lost (0 if it was not).
+    pub lost_frame: u32,
 }
 #[derive(Clone, Debug, Default)]
 pub struct Base {
@@ -21,9 +62,15 @@ pub struct Base {
     pub center: [f32; 2],
     pub radius: f32,
     pub defense: String,
+    /// `SideInfo`'s `SkillSet1` to `SkillSet5`: the sciences to buy.
+    pub skills: Vec<Vec<String>>,
     pub defense_extra: f32,
     pub front_count: u32,
     pub flank_count: u32,
+    /// `m_curWarehouseID`: the supply source of the last supply building.
+    pub warehouse: Option<u32>,
+    /// The replacement dozer in production: (factory, production id).
+    pub dozer_order: Option<(u32, u32)>,
 }
 
 fn field(b: &ih_ini::Block, name: &str) -> Vec<String> {
@@ -52,78 +99,123 @@ impl Simulation {
             }
         }
     }
-    pub(super) fn request_supply_building(&mut self, e: &mut ScriptEngine, player: u32, template: &str, minimum: i32) {
-        let Some(base) = e.bases.get(&player) else { return };
-        let Some(building) = self.templates.objects.get(template) else { return };
-        let Some(center) = self
-            .objects
-            .values()
-            .find(|o| o.owner == player && self.templates.objects[&o.template].has_kind("COMMANDCENTER"))
-            .map(|o| o.position)
-        else {
-            return;
-        };
-        let angle = building.number("PlacementViewAngle", 0.0).to_radians();
-        let mut sources: Vec<_> = self
-            .objects
-            .values()
-            .filter(|o| {
-                !o.dead
-                    && o.dock.as_ref().is_some_and(|d| {
-                        d.kind == crate::supply::DockKind::Warehouse
-                            && d.boxes.saturating_mul(self.templates.supply_box_value as i32) >= minimum
-                    })
-            })
-            .map(|o| o.position)
-            .collect();
-        sources.sort_by(|a, b| {
-            ih_math::length([a[0] - center[0], a[1] - center[1]])
-                .total_cmp(&ih_math::length([b[0] - center[0], b[1] - center[1]]))
-        });
-        for warehouse in sources {
-            if base.buildings.iter().any(|b| {
-                b.template == template
-                    && (b.object.is_some() || b.priority)
-                    && ih_math::length([b.position[0] - warehouse[0], b.position[1] - warehouse[1]]) < 350.0
-            }) {
-                continue;
-            }
-            let builder = self
-                .objects
-                .values()
-                .find(|o| {
-                    o.owner == player
-                        && !o.dead
-                        && o.dozer.is_some()
-                        && self.can_make_unit(o.id, template) == crate::production::CanMake::Ok
-                })
-                .map(|o| o.id);
-            let Some(builder) = builder else { return };
-            let direction = ih_math::atan2(center[1] - warehouse[1], center[0] - warehouse[0]);
-            for radius in [30.0, 60.0, 90.0, 120.0, 160.0, 200.0, 250.0, 300.0] {
-                for step in 0..16 {
-                    let a = direction + step as f32 * ih_math::TAU / 16.0;
-                    let position = [warehouse[0] + radius * ih_math::cos(a), warehouse[1] + radius * ih_math::sin(a)];
-                    if self.location_legal_to_build(template, position, angle, Some(builder))
-                        == crate::construction::LegalBuild::Ok
-                    {
-                        let base = e.bases.get_mut(&player).unwrap();
-                        base.buildings.push(Building {
-                            template: template.to_string(),
-                            position,
-                            angle,
-                            object: None,
-                            priority: true,
-                            automatic: false,
-                            remaining: 1,
-                        });
-                        base.next_frame = self.frame;
-                        return;
-                    }
+    /// The centre of a player's structures (`getPlayerStructureBounds`).
+    fn structure_center(&self, player: u32) -> Option<[f32; 2]> {
+        let mut bounds: Option<([f32; 2], [f32; 2])> = None;
+        for o in self.objects.values() {
+            if o.owner == player && !o.dead && self.templates.objects[&o.template].has_kind("STRUCTURE") {
+                let (lo, hi) = bounds.get_or_insert(([o.position[0], o.position[1]], [o.position[0], o.position[1]]));
+                for i in 0..2 {
+                    lo[i] = lo[i].min(o.position[i]);
+                    hi[i] = hi[i].max(o.position[i]);
                 }
             }
         }
+        bounds.map(|(lo, hi)| [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5])
     }
+
+    /// `findSupplyCenter`: the source nearest the base worth `minimum` that has
+    /// none of our supply buildings by it and is not on the enemy's side of the
+    /// map; the wanted worth halves until one is found.
+    fn find_supply_source(&self, player: u32, base: &Base, enemy: Option<u32>, mut minimum: i32) -> Option<u32> {
+        let enemy = enemy.and_then(|e| self.structure_center(e));
+        let sqr = |p: [f32; 3], q: [f32; 2]| (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2);
+        loop {
+            let best = self
+                .objects
+                .values()
+                .filter(|o| {
+                    let t = &self.templates.objects[&o.template];
+                    !o.dead
+                        && o.dock.as_ref().is_some_and(|d| {
+                            d.kind == crate::supply::DockKind::Warehouse
+                                && d.boxes.saturating_mul(self.templates.supply_box_value as i32) >= minimum
+                        })
+                        && self.players_relationship(player, o.owner) != crate::weapons::Relationship::Enemies
+                        && enemy.is_none_or(|e| sqr(o.position, base.center) * 0.4 <= sqr(o.position, e) * 0.6)
+                        && {
+                            let radius = SUPPLY_CENTER_CLOSE + t.collision_radius();
+                            !self.objects.values().any(|c| {
+                                let ct = &self.templates.objects[&c.template];
+                                c.owner == player
+                                    && !c.dead
+                                    && ct.has_kind("CASH_GENERATOR")
+                                    && ih_math::sqrt(sqr(c.position, [o.position[0], o.position[1]]))
+                                        <= radius + ct.collision_radius()
+                            })
+                        }
+                })
+                .min_by(|a, b| sqr(a.position, base.center).total_cmp(&sqr(b.position, base.center)))
+                .map(|o| o.id);
+            minimum /= 2;
+            if best.is_some() || minimum <= 100 {
+                return best;
+            }
+        }
+    }
+
+    /// `buildBySupplies`: a supply centre goes by the best source on the base's
+    /// side; anything else (defences) by the last one used, towards the enemy.
+    pub(super) fn request_supply_building(&mut self, e: &mut ScriptEngine, player: u32, name: &str, minimum: i32) {
+        let Some(base) = e.bases.get(&player) else { return };
+        let Some(t) = self.templates.objects.get(name) else { return };
+        // Scripts may ask again before the first is placed; one request is enough.
+        if base.buildings.iter().any(|b| b.template == name && b.priority && b.object.is_none() && b.lost_frame == 0) {
+            return;
+        }
+        let enemy = e.enemies.get(&player).copied();
+        let cash = t.has_kind("CASH_GENERATOR");
+        let last = base.warehouse.filter(|w| !cash && self.objects.get(w).is_some_and(|o| !o.dead));
+        let Some(source) = last.or_else(|| self.find_supply_source(player, base, enemy, minimum)) else { return };
+        let o = &self.objects[&source];
+        let at = [o.position[0], o.position[1]];
+        let (from, radius) = match (cash, enemy.and_then(|e| self.structure_center(e))) {
+            (false, Some(enemy)) => (enemy, self.templates.objects[&o.template].collision_radius()),
+            _ => (base.center, 3.0 * CELL),
+        };
+        let offset = [at[0] - from[0], at[1] - from[1]];
+        let length = ih_math::length(offset).max(1.0);
+        let near = [at[0] - offset[0] / length * radius, at[1] - offset[1] / length * radius];
+        let angle = t.number("PlacementViewAngle", 0.0).to_radians();
+        let legal =
+            |p: [f32; 2]| self.location_legal(name, p, angle, None, true) == crate::construction::LegalBuild::Ok;
+        let position = if legal(near) {
+            near
+        } else {
+            widening_search(near, 2.0 * SUPPLY_CENTER_CLOSE, 1.0, legal).unwrap_or(near)
+        };
+        let base = e.bases.get_mut(&player).unwrap();
+        base.warehouse = Some(source);
+        base.buildings.push(Building {
+            template: name.to_string(),
+            position,
+            angle,
+            priority: true,
+            ..Default::default()
+        });
+        base.next_frame = self.frame;
+    }
+
+    /// `buildSpecificBuildingNearestTeam`: at or beside a team, if there is room.
+    pub(super) fn request_building_near(&mut self, e: &mut ScriptEngine, player: u32, name: &str, at: [f32; 2]) {
+        let Some(base) = e.bases.get_mut(&player) else { return };
+        let Some(t) = self.templates.objects.get(name) else { return };
+        let angle = t.number("PlacementViewAngle", 0.0).to_radians();
+        let legal =
+            |p: [f32; 2]| self.location_legal(name, p, angle, None, true) == crate::construction::LegalBuild::Ok;
+        let position = if legal(at) { Some(at) } else { widening_search(at, 2.0 * SUPPLY_CENTER_CLOSE, 1.0, legal) };
+        if let Some(position) = position {
+            base.buildings.push(Building {
+                template: name.to_string(),
+                position,
+                angle,
+                priority: true,
+                ..Default::default()
+            });
+            base.next_frame = self.frame;
+        }
+    }
+
     /// Translate the faction build list about its command center into this start's base.
     pub fn configure_script_bases(&mut self, defs: &ih_ini::definitions::Definitions) {
         let Some(mut e) = self.script_engine.take() else { return };
@@ -157,11 +249,7 @@ impl Simulation {
                     object: None,
                     priority: yes(b, "InitiallyBuilt"),
                     automatic: yes(b, "AutomaticallyBuild"),
-                    remaining: field(b, "Rebuilds")
-                        .first()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(0i32)
-                        .saturating_add(1),
+                    lost_frame: 0,
                 });
             });
             let Some(anchor) = buildings
@@ -194,10 +282,10 @@ impl Simulation {
                 b.position = [center.position[0] + d[0] * c - d[1] * s, center.position[1] + d[1] * c + d[0] * s];
             }
             buildings[anchor].object = Some(center.id);
-            buildings[anchor].remaining -= 1;
             let mut gatherers = 1;
             let mut defense = String::new();
             let mut defense_extra = 0.0;
+            let mut skills = vec![];
             for data in defs.ordered("AIData") {
                 if let Some(v) =
                     field(data, "SkirmishBaseDefenseExtraDistance").first().and_then(|v| v.parse::<f32>().ok())
@@ -207,6 +295,15 @@ impl Simulation {
                 data.walk(&mut |b, _| {
                     if b.kind == "SideInfo" && b.args().first() == Some(&player.side) {
                         defense = field(b, "BaseDefenseStructure1").first().cloned().unwrap_or_default();
+                        skills = (1..=5)
+                            .map(|i| {
+                                b.blocks()
+                                    .filter(|s| s.kind == format!("SkillSet{i}"))
+                                    .flat_map(|s| s.fields().filter(|f| f.name == "Science"))
+                                    .filter_map(|f| f.values().first().cloned())
+                                    .collect()
+                            })
+                            .collect();
                         let key = match player.ai.unwrap() {
                             Difficulty::Easy => "ResourceGatherersEasy",
                             Difficulty::Normal => "ResourceGatherersNormal",
@@ -248,8 +345,8 @@ impl Simulation {
                     radius: base_radius,
                     defense,
                     defense_extra,
-                    front_count: 0,
-                    flank_count: 0,
+                    skills,
+                    ..Default::default()
                 },
             );
         }
@@ -386,46 +483,238 @@ impl Simulation {
         Ok(())
     }
 
+    /// A building or dozer was finished: the AI looks at its base again at once
+    /// (`onStructureProduced`, `onUnitProduced`).
+    pub(crate) fn script_base_ready(&mut self, player: u32) {
+        let frame = self.frame;
+        if let Some(base) = self.script_engine.as_mut().and_then(|e| e.bases.get_mut(&player)) {
+            base.next_frame = frame;
+        }
+    }
+
+    /// `isLocationSafe`: no visible enemies but harvesters and dozers around.
+    fn location_safe(&self, player: u32, at: [f32; 2], name: &str) -> bool {
+        let radius = self.templates.ai.supply_safe_radius + self.templates.objects[name].collision_radius();
+        let bits = crate::stealth::bits();
+        !self.objects.values().any(|o| {
+            let t = &self.templates.objects[&o.template];
+            !o.dead
+                && o.contained_by.is_none()
+                && self.players_relationship(player, o.owner) == crate::weapons::Relationship::Enemies
+                && (o.status & bits.stealthed == 0 || o.status & bits.detected != 0)
+                && !["HARVESTER", "DOZER", "INERT"].iter().any(|k| t.has_kind(k))
+                && ih_math::length([o.position[0] - at[0], o.position[1] - at[1]]) <= radius + t.collision_radius()
+        })
+    }
+
+    /// `findDozer`: the nearest idle dozer, else one that is only repairing;
+    /// never one that is building or gathering. With none at all, orders one.
+    fn find_script_dozer(&mut self, base: &mut Base, player: u32, at: [f32; 2]) -> Option<u32> {
+        let mut any = false;
+        let mut idle: Option<(f32, u32)> = None;
+        let mut busy = None;
+        for o in self.objects.values().filter(|o| o.owner == player && !o.dead) {
+            let Some(d) = &o.dozer else { continue };
+            let pending = d.tasks.iter().any(|t| t.target.is_some());
+            if !pending && o.truck.as_ref().is_some_and(|t| t.force_wanting || d.worker == Some(true)) {
+                continue;
+            }
+            any = true;
+            if o.disabled.any() || d.tasks[crate::construction::TASK_BUILD].target.is_some() {
+                continue;
+            }
+            if pending {
+                busy = busy.or(Some(o.id));
+                continue;
+            }
+            let distance = (o.position[0] - at[0]).powi(2) + (o.position[1] - at[1]).powi(2);
+            if idle.is_none_or(|(best, _)| distance < best) {
+                idle = Some((distance, o.id));
+            }
+        }
+        if !any {
+            self.queue_script_dozer(base, player);
+        }
+        idle.map(|(_, id)| id).or(busy)
+    }
+
+    /// `queueDozer`: one at a time, at an idle factory if there is one.
+    fn queue_script_dozer(&mut self, base: &mut Base, player: u32) {
+        if let Some((factory, production)) = base.dozer_order
+            && self
+                .objects
+                .get(&factory)
+                .and_then(|o| o.production.as_ref())
+                .is_some_and(|p| p.queue.iter().any(|entry| entry.id == production))
+        {
+            return;
+        }
+        base.dozer_order = None;
+        let sold = crate::construction::status_bits(&["SOLD"]);
+        let mut best: Option<(bool, u32, String)> = None;
+        for o in self.objects.values() {
+            let Some(production) = &o.production else { continue };
+            if o.owner != player || o.dead || o.status & sold != 0 || self.under_construction(o.id) {
+                continue;
+            }
+            let busy = !production.queue.is_empty();
+            if best.as_ref().is_some_and(|(b, _, _)| *b <= busy) {
+                continue;
+            }
+            let set = self.templates.objects[&o.template].values("CommandSet").first().cloned().unwrap_or_default();
+            let unit = self
+                .templates
+                .command_sets
+                .get(&set)
+                .into_iter()
+                .flatten()
+                .filter_map(|b| self.templates.command_buttons.get(b))
+                .find(|(command, unit)| {
+                    command == "UNIT_BUILD"
+                        && self.templates.objects.get(unit).is_some_and(|t| t.has_kind("DOZER"))
+                        && self.can_make_unit(o.id, unit) == crate::production::CanMake::Ok
+                })
+                .map(|(_, unit)| unit.clone());
+            if let Some(unit) = unit {
+                best = Some((busy, o.id, unit));
+            }
+        }
+        if let Some((_, factory, unit)) = best
+            && let Ok(production) = self.queue_create_unit(factory, &unit)
+        {
+            base.dozer_order = Some((factory, production));
+        }
+    }
+
+    /// `buildStructureWithDozer`: at the planned place, else at the nearest
+    /// legal one around it. With none, or no way there, the AI cheats: it builds
+    /// at the plan unless enemies are there, and moves its dozer to the site.
+    fn build_with_script_dozer(
+        &mut self,
+        base: &mut Base,
+        player: u32,
+        name: &str,
+        plan: [f32; 2],
+        angle: f32,
+    ) -> Option<u32> {
+        let dozer = self.find_script_dozer(base, player, plan)?;
+        if self.money(player) < self.cost_to_build(&self.templates.objects[name], player)
+            || self.can_make_unit(dozer, name) != crate::production::CanMake::Ok
+            || !self.location_clear_of_enemies(name, plan, angle, dozer)
+        {
+            return None;
+        }
+        let legal =
+            |p: [f32; 2]| self.location_legal(name, p, angle, Some(dozer), true) == crate::construction::LegalBuild::Ok;
+        let at = if legal(plan) { plan } else { widening_search(plan, 120.0 * CELL, 2.0, legal).unwrap_or(plan) };
+        let o = &self.objects[&dozer];
+        let from = crate::terrain::Waypoint { position: [o.position[0], o.position[1]], layer: o.layer };
+        if !self.grid.quick_path_exists(from, crate::terrain::Waypoint::ground(at), 0.0) {
+            self.forget_cells(dozer);
+            let z = self.map.ground_height(at[0], at[1]);
+            let o = self.objects.get_mut(&dozer).unwrap();
+            o.position = [at[0], at[1], z];
+            o.previous_position = o.position;
+            o.layer = 0;
+            self.update_pos(dozer);
+            self.rebuild_partition_now();
+        }
+        match self.build_object_now(dozer, name, at, angle) {
+            Ok(id) => Some(id),
+            Err(err) => {
+                self.events.push(format!("AI player {player}: {err}"));
+                None
+            }
+        }
+    }
+
+    /// `AISkirmishPlayer::doBaseBuilding` and `processBaseBuilding`.
     pub(super) fn update_script_buildings(&mut self, e: &mut ScriptEngine) {
         for (&player, base) in &mut e.bases {
             if !base.enabled || self.frame < base.next_frame {
                 continue;
             }
+            // Checked every two seconds, or at once when something finishes.
             base.next_frame = self.frame + 60;
-            for b in &mut base.buildings {
-                if b.object.is_some_and(|id| self.objects.get(&id).is_none_or(|o| o.dead)) {
-                    b.object = None;
-                }
-                if b.object.is_some() || (!b.priority && !b.automatic) || b.remaining == 0 {
-                    continue;
-                }
-                let builder = self
-                    .objects
-                    .values()
-                    .find(|o| {
-                        o.owner == player
-                            && !o.dead
-                            && !o.disabled.any()
-                            && o.dozer.as_ref().is_some_and(|d| d.primary == crate::construction::Primary::Idle)
-                            && self.can_make_unit(o.id, &b.template) == crate::production::CanMake::Ok
-                    })
-                    .map(|o| o.id);
-                let Some(builder) = builder else { continue };
-                if self.location_legal_to_build(&b.template, b.position, b.angle, Some(builder))
-                    != crate::construction::LegalBuild::Ok
-                {
-                    continue;
-                }
-                match self.build_object_now(builder, &b.template, b.position, b.angle) {
-                    Ok(id) => {
-                        b.object = Some(id);
-                        b.priority = false;
-                        b.remaining -= 1;
-                        break;
+            let (supply, demand) = self.energy(player);
+            let under_powered = supply < demand;
+            let mut power_coming = false;
+            let mut plan = None;
+            let mut power_plan = None;
+            for i in 0..base.buildings.len() {
+                let (name, position) = (base.buildings[i].template.clone(), base.buildings[i].position);
+                let Some(t) = self.templates.objects.get(&name) else { continue };
+                let power = t.has_kind("FS_POWER") && !t.has_kind("CASH_GENERATOR");
+                if let Some(id) = base.buildings[i].object {
+                    if self.objects.get(&id).is_none_or(|o| o.dead || o.owner != player) {
+                        // Destroyed or captured.
+                        base.buildings[i].object = None;
+                        base.buildings[i].lost_frame = self.frame + 1;
+                    } else {
+                        if self.under_construction(id) {
+                            power_coming |= power;
+                            self.keep_building(base, player, id);
+                        }
+                        continue;
                     }
-                    Err(err) => self.events.push(format!("AI player {player}: {err}")),
+                }
+                if base.buildings[i].lost_frame > 0 {
+                    if base.buildings[i].lost_frame + self.templates.ai.rebuild_delay > self.frame {
+                        continue;
+                    }
+                    base.buildings[i].lost_frame = 0;
+                }
+                if !self.location_safe(player, position, &name) {
+                    continue;
+                }
+                let b = &base.buildings[i];
+                if b.priority {
+                    plan = plan.or(Some(i));
+                }
+                if power && (under_powered || b.automatic) {
+                    power_plan = power_plan.or(Some(i));
                 }
             }
+            if let Some(p) = power_plan
+                && !power_coming
+                && plan.is_none_or(|i| base.buildings[i].template != base.buildings[p].template)
+            {
+                plan = Some(p);
+            }
+            let Some(i) = plan else { continue };
+            let Building { template, position, angle, .. } = base.buildings[i].clone();
+            if let Some(id) = self.build_with_script_dozer(base, player, &template, position, angle) {
+                base.buildings[i].object = Some(id);
+                let ai = &self.templates.ai;
+                let money = self.money(player);
+                let rate = if money < ai.poor {
+                    ai.structures_poor_rate
+                } else if money > ai.wealthy {
+                    ai.structures_wealthy_rate
+                } else {
+                    1.0
+                };
+                // Never more than three seconds in a skirmish.
+                base.next_frame = self.frame + ((ai.structure_frames / rate) as u32).clamp(1, 90);
+            }
+        }
+    }
+
+    /// A site whose dozer was killed, captured or called away gets another. (The
+    /// original also repeats the order to a dozer already at work.)
+    fn keep_building(&mut self, base: &mut Base, player: u32, site: u32) {
+        let working = self.objects[&site].builder.and_then(|b| self.objects.get(&b)).is_some_and(|o| {
+            !o.dead
+                && o.owner == player
+                && !o.disabled.has(crate::disabled::DisabledReason::Unmanned)
+                && o.dozer.as_ref().is_some_and(|d| d.tasks[crate::construction::TASK_BUILD].target == Some(site))
+        });
+        if working {
+            return;
+        }
+        let at = self.objects[&site].position;
+        if let Some(dozer) = self.find_script_dozer(base, player, [at[0], at[1]]) {
+            let _ = self.resume_construction(dozer, site);
         }
     }
 
@@ -565,7 +854,7 @@ impl Simulation {
             count += 1;
             let angle = ih_math::atan2(goal[1] - base.center[1], goal[0] - base.center[0]) + offset;
             let at = [base.center[0] + radius * ih_math::cos(angle), base.center[1] + radius * ih_math::sin(angle)];
-            if self.location_legal_to_build(template, at, t.number("PlacementViewAngle", 0.0).to_radians(), None)
+            if self.location_legal(template, at, t.number("PlacementViewAngle", 0.0).to_radians(), None, true)
                 == crate::construction::LegalBuild::Ok
             {
                 position = Some(at);
@@ -586,7 +875,7 @@ impl Simulation {
                 object: None,
                 priority: true,
                 automatic: false,
-                remaining: 1,
+                lost_frame: 0,
             });
             base.next_frame = self.frame;
         }

@@ -2605,9 +2605,6 @@ The remaining M6 audio infrastructure is implemented for the current engine:
   submitted a GUI click. A human listening review remains a review task.
 
 The interface closure below completes the current M6 implementation slice.
-M7 follows: SCB script execution,
-skirmish build lists and teams, AI and victory conditions. Its first-playable
-check is complete matches against every AI general at each difficulty.
 
 ### M6 control bar and command routing
 
@@ -2653,9 +2650,8 @@ This is sandbox verification; human play/listening review remains outstanding.
 
 M6 does not implement missing simulation commands: attack-move, dedicated
 construction cancellation and unported module actions remain disabled. Existing
-M4/M5 visual/gameplay gaps still apply. M7 must connect script music/dialogue/EVA
-requests and implement SCB execution, skirmish build lists/teams, AI and victory
-conditions before complete matches against computer generals are possible.
+M4/M5 visual/gameplay gaps still apply. Script music and dialogue requests are
+not connected yet (see M7).
 
 ### Clips the game data does not ship
 
@@ -2680,7 +2676,7 @@ random pick lands on one of them.
   Enhanced and The Score music packs, which the profile leaves out, so those
   tracks are silent in the game too.
 
-## M7. Script engine and skirmish AI (in progress)
+## M7. Script engine and skirmish AI (first playable; played match pending)
 
 ### Script files
 
@@ -2709,8 +2705,7 @@ chunk readers, `Parameter::ReadParameter`), `DataChunkInput::readNameKey` and
   conditions `FLAG`, `COUNTER`, `PLAYER_HAS_OBJECT_COMPARISON`,
   `CONDITION_TRUE`, `NAMED_NOT_DESTROYED`. The full list is in
   `docs/coverage/m7-scripts.md` and sets the porting order.
-- Not yet: the `.scb` file's players and teams (`ScriptsPlayers`,
-  `ScriptTeams`), the old-version parameter fix-ups, and the engine itself.
+- Not yet: the old-version parameter fix-ups.
 
 ### The script engine core
 
@@ -2762,11 +2757,9 @@ From `ScriptEngine.cpp` (`update`, `executeScripts`, `executeScript`,
     `PLAYER_HAS_OBJECT_COMPARISON`.
   - Actions reached: `OBJECTLIST_ADDOBJECTTYPE`, `SET_ATTACK_PRIORITY_THING`,
     `SKIRMISH_BUILD_BUILDING`, `PLAYER_GIVE_MONEY` and others.
-- Not yet: condition teams (`conditionTeamName`), UI-interaction flags,
-  sequential scripts, fades, every other condition and action, script team
-  definitions (`ScriptTeams`), and wiring the engine into skirmish starts in
-  the game. Whether the civilian list should also stay with the civilian
-  player once a human takes a copy needs checking against the original.
+- Not yet: UI-interaction flags, fades, and the conditions and actions only
+  campaign maps use. Whether the civilian list should also stay with the
+  civilian player once a human takes a copy needs checking against the original.
 
 ### World conditions and faction construction
 
@@ -2783,10 +2776,6 @@ Faction construction reads AIData's SkirmishBuildList, transforms the plan about
 the starting command center, marks requested entries and uses real dozers,
 placement checks and paid construction. Frame-zero dozer orders are now valid.
 AI base requests and object-list/count state participate in the state hash.
-
-This is an implementation step, not M7 completion: production/recruitment of
-script teams, further script calls, native-game integration and completed-match
-verification against all generals/difficulties are still required.
 
 ### Team work orders and native skirmish integration
 
@@ -2806,8 +2795,90 @@ and membership, and that the free spawn waits for construction and runs once.
 Menu-started skirmishes now assign scripts, teams and faction build lists.
 Starting dozers are moved out of terrain/structure cells blocked for their
 radius. Newly constructed/produced templates load their draw assets as needed.
-Stock USA reached power, barracks, supply center, war factory, airfield and real
-infantry/vehicle production in headless checks; short China/GLA opening checks
-also progressed. This does not establish completed-match M7 verification.
-Sequential scripts, remaining reached calls, victory handling and all-general /
-all-difficulty completed-game checks remain to be implemented and verified.
+
+### The computer player
+
+From `AIPlayer.cpp`, `AISkirmishPlayer.cpp`, `Team.cpp`, `AI.cpp` and
+`ScriptActions.cpp`: `script_engine/teams.rs`, `script_engine/building.rs` and
+`script_engine/world.rs`.
+
+- Team building follows the original: the teams whose production condition holds
+  compete by priority, one of the highest is drawn at random, and its units are
+  recruited from teams that can spare them or trained. A team out of time goes
+  with its required units or disbands. Teams under strength are reinforced.
+  Scripts run on creation, enemy sighted, all clear, idle, unit lost and team
+  destroyed, and success and failure move a team's priority.
+- Base building follows the general's build list, rebuilds lost structures,
+  replaces dozers and adds base defences and supply centres. Sciences are bought
+  in the order of the side's `SkillSet`s.
+- `TEAM_ATTACK_AREA`, `TEAM_SET_ATTITUDE`, `RECRUIT_TEAM`, the command-button
+  team actions and nearest-team building work.
+- A dozer is no longer pushed off its own building site (`fixInvalidPosition`
+  exempts dozers). This was what stalled most bases.
+- The locked Boss General is no longer offered as a skirmish side: 12 remain.
+
+### Fixes that finished matches needed
+
+- Gridlock. The original lets bodies overlap in several cases, which dissolves
+  jams; bodies here never overlap, so a ring of units waiting for each other
+  stood still for good. A ground unit that has had an order to move for five
+  seconds (`GRIDLOCK`) without moving now passes through others for two. This is
+  a deviation. It changes the replay hashes of `m4-group`,
+  `m4-traffic-bridges-contra`, `m5-supply` and `m5-transports`; their orders end
+  with the same outcomes. `m5-construction` changes with the dozer fix.
+- `KillWhenRestingOnGround`: wreckage dies where it lands instead of piling up,
+  which changes the hashes of `m5-fight` and `m5-missiles`.
+- A weapon with `WeaponSpeed = 0` (`TroopCrawlerAssault`) never lands its damage,
+  instead of overflowing the frame count.
+- An airfield refuses aircraft orders instead of taking the money and losing the
+  aircraft, until parking places are ported.
+
+### Match checks
+
+Every general at each difficulty plays a match to its result: 36 of 36 won by the
+computer against an idle USA player on stock Tournament Desert, both starting
+with one command centre and dozer. Frames to the result (30 per second):
+
+| General | Easy | Normal | Hard |
+|---|---|---|---|
+| America | 28,131 | 11,944 | 8,505 |
+| AmericaLaserGeneral | 27,756 | 11,032 | 6,302 |
+| AmericaAirForceGeneral | 60,856 | 12,364 | 21,867 |
+| AmericaSuperWeaponGeneral | 60,702 | 31,487 | 20,256 |
+| China | 60,553 | 10,776 | 7,699 |
+| ChinaNukeGeneral | 61,670 | 12,714 | 7,546 |
+| ChinaTankGeneral | 60,044 | 10,188 | 8,127 |
+| ChinaInfantryGeneral | 62,711 | 8,849 | 6,654 |
+| GLADemolitionGeneral | 38,386 | 13,526 | 11,260 |
+| GLA | 60,053 | 13,356 | 9,288 |
+| GLAStealthGeneral | 78,584 | 25,554 | 8,184 |
+| GLAToxinGeneral | 60,033 | 14,450 | 7,548 |
+
+Easy is slow by the stock scripts' own timers: they launch attacks 210 seconds
+apart and escalate one step every 20 seconds.
+
+Two computer players against each other on Hard (Tournament Desert) also finish:
+GLA beats China at frame 40,974, USA beats China at 11,247, the Tank General beats
+the Air Force General at 11,334, and the Toxin General beats the Air Force General
+at 17,214. So do Hard games against an idle player on Alpine Assault (USA, Nuke
+General) and Winter Wolf (GLA, China).
+
+`ih-tools skirmish-scripts` plays a match headless and prints the result, what
+each builder is doing, units that are ordered to move but stand still, refused
+orders and unhandled script calls. `--opponent` puts a second computer player in
+the other slot.
+
+### Left for later
+
+- Needs simulation work planned for M8: aircraft (parking places,
+  `JetAIUpdate`), so no general flies planes from an airfield;
+  `TEAM_HUNT_WITH_COMMAND_BUTTON` (capturing, sniping, demo charges and other
+  special abilities); `TEAM_GUARD_IN_TUNNEL_NETWORK`;
+  `TEAM_CAPTURE_NEAREST_UNOWNED_FACTION_UNIT`; `PLAYER_TRIGGERED_SPECIAL_POWER`
+  and `PLAYER_COMPLETED_SPECIAL_POWER`; GLA rebuild holes; attack-move.
+- Spy satellite pings never expire (`DeletionUpdate`,
+  `DynamicShroudClearingRangeUpdate`), so the area they reveal stays in view.
+- `MUSIC_SET_TRACK`, `MUSIC_TRACK_HAS_COMPLETED` and `SPEECH_PLAY` are not
+  connected to the audio engine.
+- The conditions and actions that only campaign maps use.
+- A person has not yet played a full match against the computer.

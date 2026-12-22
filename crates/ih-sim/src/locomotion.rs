@@ -262,6 +262,7 @@ impl Body<'_> {
         mut desired_speed: f32,
         blocked: &mut bool,
         valid: &dyn Fn([f32; 2]) -> bool,
+        dozer: bool,
         z: Heights,
     ) -> [f32; 2] {
         self.loco.maintain_pos = None;
@@ -274,8 +275,9 @@ impl Body<'_> {
             self.loco.is_braking = false;
             self.loco.braking_factor = 1.0;
         }
-        // Ground bodies that have ended up on invalid terrain are pushed back first.
-        if !l.air() && !valid([self.position[0], self.position[1]]) && self.fix_invalid_position(valid) {
+        // Ground bodies that have ended up on invalid terrain are pushed back first,
+        // except dozers, which work inside their building sites.
+        if !l.air() && !dozer && !valid([self.position[0], self.position[1]]) && self.fix_invalid_position(valid) {
             return [0.0; 2];
         }
         let (dx, dy) = (goal[0] - self.position[0], goal[1] - self.position[1]);
@@ -852,6 +854,29 @@ mod air_tests {
     use super::*;
     use crate::templates::Templates;
     use ih_ini::definitions::Definitions;
+
+    #[test]
+    fn a_dozer_is_not_pushed_out_of_its_building_site() {
+        let mut d = Definitions::default();
+        d.add_document(ih_ini::parse(b"Locomotor Treads\nSurfaces = GROUND\nSpeed = 30\nAcceleration = 30\nBraking = 50\nTurnRate = 90\nAppearance = TREADS\nEnd\n"));
+        let t = Templates::from_definitions(&d);
+        // The site covers everything west of x = 50; the goal is inside it.
+        let site = |q: [f32; 2]| q[0] >= 50.0;
+        let z = Heights { ground: 0.0, surface: 0.0 };
+        for (dozer, toward_goal) in [(true, true), (false, false)] {
+            let mut b = Body {
+                position: &mut [48.0, 55.0, 0.0],
+                angle: &mut std::f32::consts::PI.clone(),
+                physics: &mut Physics::default(),
+                loco: &mut LocoState::default(),
+                major_radius: 1.0,
+                bounding_radius: 1.0,
+                frame: 0,
+            };
+            b.move_towards_position(&t.locomotors["Treads"], [0.0, 55.0, 0.0], 48.0, 1.0, &mut false, &site, dozer, z);
+            assert_eq!(b.physics.accel[0] < 0.0, toward_goal);
+        }
+    }
 
     #[test]
     fn hover_lifts_to_and_holds_preferred_height() {

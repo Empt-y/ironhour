@@ -889,7 +889,8 @@ impl Simulation {
         let damage_pos = if wt.projectile.is_some() && !detonation { dest } else { damage_pos };
         if delay < 1.0 {
             self.deal_damage(id, wt, damage_id, damage_pos);
-        } else {
+        } else if delay.is_finite() {
+            // `WeaponSpeed = 0` (TroopCrawlerAssault, which only unloads): never lands.
             self.delayed_damage.push(DelayedDamage {
                 weapon: wt.name.clone(),
                 position: damage_pos,

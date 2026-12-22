@@ -67,7 +67,7 @@ impl Simulation {
         [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5]
     }
 
-    fn script_inside(area: &ih_formats::map::PolygonTrigger, p: [f32; 3]) -> bool {
+    pub(super) fn script_inside(area: &ih_formats::map::PolygonTrigger, p: [f32; 3]) -> bool {
         let mut inside = false;
         for (a, b) in area.points.iter().zip(area.points.iter().cycle().skip(1)).take(area.points.len()) {
             if (a[1] as f32 > p[1]) != (b[1] as f32 > p[1])
@@ -352,6 +352,16 @@ impl Simulation {
         })
     }
 
+    /// `doCommandButton`: special powers and upgrades. Unit abilities (capture,
+    /// hack, sabotage and the like) come with their modules.
+    fn script_command_button(&mut self, unit: u32, button: &str, target: Option<u32>) {
+        if let Some(power) = self.templates.command_button_powers.get(button).cloned() {
+            let _ = self.do_special_power(unit, &power, target, None);
+        } else if let Some(upgrade) = self.templates.command_button_upgrades.get(button).cloned() {
+            let _ = self.queue_upgrade(unit, &upgrade);
+        }
+    }
+
     pub(super) fn script_world_action(&mut self, e: &mut ScriptEngine, c: &Call) -> bool {
         match name_of(c) {
             "TEAM_MERGE_INTO_TEAM" => {
@@ -388,6 +398,7 @@ impl Simulation {
                             })
                             .map(|o| [o.position[0], o.position[1]]);
                         if let Some(point) = point {
+                            e.teams.get_mut(&team).unwrap().hunt = false;
                             for unit in e.teams[&team].members.clone() {
                                 let _ = self.begin_move(unit, point, crate::ai::AiState::MoveTo, Default::default());
                             }
@@ -436,6 +447,7 @@ impl Simulation {
                         name_of(c) == "SKIRMISH_FOLLOW_APPROACH_PATH",
                     );
                     if let Some((first, remaining)) = points.split_first() {
+                        e.teams.get_mut(&id).unwrap().hunt = false;
                         for unit in e.teams[&id].members.clone() {
                             let _ = self.begin_move(
                                 unit,
@@ -499,11 +511,7 @@ impl Simulation {
                 let button = param_str(c, 1);
                 for team in e.team_ids(param_str(c, 0)) {
                     for unit in e.teams[&team].members.clone() {
-                        if let Some(power) = self.templates.command_button_powers.get(button).cloned() {
-                            let _ = self.do_special_power(unit, &power, None, None);
-                        } else if let Some(upgrade) = self.templates.command_button_upgrades.get(button).cloned() {
-                            let _ = self.queue_upgrade(unit, &upgrade);
-                        }
+                        self.script_command_button(unit, button, None);
                     }
                 }
             }
@@ -520,6 +528,7 @@ impl Simulation {
             }
             "TEAM_ENTER_NAMED" | "TEAM_LOAD_TRANSPORTS" | "TEAM_GARRISON_NEAREST_BUILDING" => {
                 for id in e.team_ids(param_str(c, 0)) {
+                    e.teams.get_mut(&id).unwrap().hunt = false;
                     let team = e.teams[&id].clone();
                     for unit in team.members.iter().copied() {
                         let at = self.objects[&unit].position;
@@ -584,16 +593,88 @@ impl Simulation {
                     self.request_supply_building(e, player, param_str(c, 1), param_int(c, 2));
                 }
             }
-            "BUILD_TEAM" => self.request_script_team(e, param_str(c, 0)),
-            "TEAM_HUNT" => {
+            "BUILD_TEAM" => self.request_script_team(e, param_str(c, 0), true),
+            "RECRUIT_TEAM" => self.recruit_script_team(e, param_str(c, 0), param_real(c, 1)),
+            "TEAM_HUNT" | "TEAM_ATTACK_AREA" => {
                 for id in e.team_ids(param_str(c, 0)) {
-                    e.teams.get_mut(&id).unwrap().hunt = true;
+                    let team = e.teams.get_mut(&id).unwrap();
+                    team.hunt = true;
+                    team.hunt_area = (name_of(c) == "TEAM_ATTACK_AREA").then(|| param_str(c, 1).to_string());
+                }
+            }
+            "TEAM_SET_ATTITUDE" => {
+                for id in e.team_ids(param_str(c, 0)) {
+                    e.teams.get_mut(&id).unwrap().attitude = param_int(c, 1);
+                }
+            }
+            "TEAM_PARTIAL_USE_COMMANDBUTTON" => {
+                let button = param_str(c, 2);
+                for team in e.team_ids(param_str(c, 1)) {
+                    let units: Vec<_> = e.teams[&team]
+                        .members
+                        .iter()
+                        .copied()
+                        .filter(|id| {
+                            self.objects.get(id).is_some_and(|o| {
+                                self.templates.objects[&o.template]
+                                    .values("CommandSet")
+                                    .first()
+                                    .and_then(|set| self.templates.command_sets.get(set))
+                                    .is_some_and(|set| set.iter().any(|b| b == button))
+                            })
+                        })
+                        .collect();
+                    let count = (param_real(c, 0) / 100.0 * units.len() as f32) as usize;
+                    for unit in units.into_iter().take(count) {
+                        self.script_command_button(unit, button, None);
+                    }
+                }
+            }
+            "TEAM_ALL_USE_COMMANDBUTTON_ON_NEAREST_OBJECTTYPE" => {
+                for team in e.team_ids(param_str(c, 0)) {
+                    let members = e.teams[&team].members.clone();
+                    let Some(player) = e.teams.get(&team).map(|t| t.player) else { continue };
+                    let Some(at) = members.iter().find_map(|id| self.objects.get(id)).map(|o| o.position) else {
+                        continue;
+                    };
+                    let distance = |o: &crate::simulation::Object| {
+                        (o.position[0] - at[0]).powi(2) + (o.position[1] - at[1]).powi(2)
+                    };
+                    // Only enemy and neutral objects, as in the original.
+                    let target = self
+                        .objects
+                        .values()
+                        .filter(|o| {
+                            !o.dead
+                                && self.players_relationship(player, o.owner) != crate::weapons::Relationship::Allies
+                                && e.object_lists
+                                    .get(param_str(c, 2))
+                                    .map_or(o.template == param_str(c, 2), |list| list.contains(&o.template))
+                        })
+                        .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+                        .map(|o| o.id);
+                    if let Some(target) = target {
+                        for unit in members {
+                            self.script_command_button(unit, param_str(c, 1), Some(target));
+                        }
+                    }
+                }
+            }
+            "AI_PLAYER_BUILD_TYPE_NEAREST_TEAM" => {
+                if let Some(player) = e.player_named(param_str(c, 0)) {
+                    for team in e.team_ids(param_str(c, 2)) {
+                        let at = e.teams[&team].members.iter().find_map(|id| self.objects.get(id)).map(|o| o.position);
+                        if let Some(at) = at {
+                            self.request_building_near(e, player, param_str(c, 1), [at[0], at[1]]);
+                        }
+                    }
                 }
             }
             "TEAM_STOP" | "TEAM_STOP_AND_DISBAND" => {
                 for id in e.team_ids(param_str(c, 0)) {
                     let team = e.teams.get_mut(&id).unwrap();
                     team.hunt = false;
+                    team.hunt_area = None;
                     for unit in &team.members {
                         let _ = self.enqueue(self.frame, crate::Command::Stop { object: *unit });
                     }
@@ -603,9 +684,12 @@ impl Simulation {
                 }
             }
             "TEAM_INCREASE_PRIORITY" | "TEAM_DECREASE_PRIORITY" => {
-                if let Some(proto) = e.prototypes.get_mut(param_str(c, 0)) {
-                    proto.priority +=
-                        if name_of(c) == "TEAM_INCREASE_PRIORITY" { param_int(c, 1) } else { -param_int(c, 1) };
+                if let Some(proto) = e.team_prototype(param_str(c, 0)) {
+                    proto.priority += if name_of(c) == "TEAM_INCREASE_PRIORITY" {
+                        proto.success_increase
+                    } else {
+                        -proto.failure_decrease
+                    };
                 }
             }
             "PLAYER_ENABLE_BASE_CONSTRUCTION"
@@ -625,9 +709,10 @@ impl Simulation {
             "SKIRMISH_BUILD_BUILDING" => {
                 if let Some(player) = e.current.map(|i| e.sides[i].player)
                     && let Some(base) = e.bases.get_mut(&player)
-                    && let Some(building) = base.buildings.iter_mut().find(|b| {
-                        b.template == param_str(c, 0) && b.object.is_none() && !b.priority && b.remaining != 0
-                    })
+                    && let Some(building) = base
+                        .buildings
+                        .iter_mut()
+                        .find(|b| b.template == param_str(c, 0) && b.object.is_none() && !b.priority)
                 {
                     building.priority = true;
                     base.next_frame = self.frame;

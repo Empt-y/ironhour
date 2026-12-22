@@ -81,6 +81,23 @@ fn a_dying_tank_leaves_survivors_and_debris_that_expires() {
     assert_eq!(count(&s, "GenericDebris"), 0, "expired");
 }
 
+/// `KillWhenRestingOnGround`: stock debris has no lifetime of its own.
+#[test]
+fn debris_dies_where_it_comes_to_rest() {
+    let mut defs = Definitions::default();
+    let ini = String::from_utf8_lossy(INI)
+        .replace("Mass = 1\n", "Mass = 1\nKillWhenRestingOnGround = Yes\n")
+        .replace("MinLifetime = 1000\nMaxLifetime = 2000\nMass = 5", "Mass = 5");
+    defs.add_document(ih_ini::parse(ini.as_bytes()));
+    let mut s = Simulation::new(sim().map.clone(), Arc::new(Templates::from_definitions(&defs)), 35);
+    let t = s.spawn("Tank", [300.0, 300.0], 1).unwrap();
+    s.kill(t, ih_sim::body::DAMAGE_UNRESISTABLE, ih_sim::body::DEATH_NORMAL);
+    run(&mut s, 5);
+    assert_eq!(count(&s, "GenericDebris"), 3, "still flying");
+    run(&mut s, 300);
+    assert_eq!(count(&s, "GenericDebris"), 0);
+}
+
 #[test]
 fn a_weapon_fire_ocl_spawns_at_the_shooter() {
     let mut s = sim();

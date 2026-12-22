@@ -237,12 +237,21 @@ pub struct PhysicsData {
     pub z_friction: f32,
     /// `AerodynamicFriction`, per frame.
     pub aerodynamic_friction: f32,
+    /// `KillWhenRestingOnGround`: wreckage, which dies where it lands.
+    pub kill_at_rest: bool,
 }
 
 impl Default for PhysicsData {
     /// `DEFAULT_MASS` and the `DEFAULT_*_FRICTION` constants (already per frame).
     fn default() -> Self {
-        Self { mass: 1.0, forward_friction: 0.15, lateral_friction: 0.15, z_friction: 0.8, aerodynamic_friction: 0.0 }
+        Self {
+            mass: 1.0,
+            forward_friction: 0.15,
+            lateral_friction: 0.15,
+            z_friction: 0.8,
+            aerodynamic_friction: 0.0,
+            kill_at_rest: false,
+        }
     }
 }
 
@@ -252,6 +261,10 @@ impl Template {
         let m = self.modules.iter().find(|m| m.class == "PhysicsBehavior")?;
         let mut d = PhysicsData::default();
         for f in m.block.fields() {
+            if f.name == "KillWhenRestingOnGround" {
+                d.kill_at_rest = f.values().first().is_some_and(|v| v.eq_ignore_ascii_case("yes"));
+                continue;
+            }
             let Some(v) = f.values().first().and_then(|v| ih_ini::values::scan_real(v.as_bytes()).ok()) else {
                 continue;
             };
@@ -361,6 +374,8 @@ pub struct Templates {
 pub struct BuildSettings {
     pub height_variation: f32,
     pub min_edge_distance: f32,
+    /// `SupplyBuildBorder`.
+    pub supply_border: f32,
 }
 
 /// `GameData`'s damage-state thresholds, with the original defaults.
@@ -450,12 +465,34 @@ impl Templates {
             force_idle_frames: ms("ForceIdleMSEC", a.force_idle_frames),
             guard_inner_human: global(defs, "AIData", "GuardInnerModifierHuman").unwrap_or(a.guard_inner_human),
             guard_outer_human: global(defs, "AIData", "GuardOuterModifierHuman").unwrap_or(a.guard_outer_human),
+            guard_inner_ai: global(defs, "AIData", "GuardInnerModifierAI").unwrap_or(a.guard_inner_ai),
+            guard_outer_ai: global(defs, "AIData", "GuardOuterModifierAI").unwrap_or(a.guard_outer_ai),
+            alert_range: global(defs, "AIData", "AlertRangeModifier").unwrap_or(a.alert_range),
+            aggressive_range: global(defs, "AIData", "AggressiveRangeModifier").unwrap_or(a.aggressive_range),
+            attack_priority_distance: global(defs, "AIData", "AttackPriorityDistanceModifier")
+                .filter(|v| *v > 0.0)
+                .unwrap_or(a.attack_priority_distance),
+            max_recruit_distance: global(defs, "AIData", "MaxRecruitRadius").unwrap_or(a.max_recruit_distance),
+            team_resources: global(defs, "AIData", "TeamResourcesToStart").unwrap_or(a.team_resources),
+            team_frames: global(defs, "AIData", "TeamSeconds").map_or(a.team_frames, |v| v * 30.0),
+            teams_poor_rate: global(defs, "AIData", "TeamsPoorRate").filter(|v| *v > 0.0).unwrap_or(a.teams_poor_rate),
+            teams_wealthy_rate: global(defs, "AIData", "TeamsWealthyRate")
+                .filter(|v| *v > 0.0)
+                .unwrap_or(a.teams_wealthy_rate),
             guard_chase_frames: ms("GuardChaseUnitsDuration", a.guard_chase_frames),
             guard_scan: ms("GuardEnemyScanRate", a.guard_scan),
             guard_return_scan: ms("GuardEnemyReturnScanRate", a.guard_return_scan),
             attack_uses_los: flag("AttackUsesLineOfSight", a.attack_uses_los),
             attack_ignore_insignificant: flag("AttackIgnoreInsignificantBuildings", a.attack_ignore_insignificant),
             supply_safe_radius: global(defs, "AIData", "SupplyCenterSafeRadius").unwrap_or(a.supply_safe_radius),
+            rebuild_delay: global(defs, "AIData", "RebuildDelayTimeSeconds")
+                .map_or(a.rebuild_delay, |s| (s * 30.0) as u32),
+            structure_frames: global(defs, "AIData", "StructureSeconds").map_or(a.structure_frames, |s| s * 30.0),
+            poor: global(defs, "AIData", "Poor").map_or(a.poor, |v| v as u32),
+            wealthy: global(defs, "AIData", "Wealthy").map_or(a.wealthy, |v| v as u32),
+            structures_poor_rate: global(defs, "AIData", "StructuresPoorRate").unwrap_or(a.structures_poor_rate),
+            structures_wealthy_rate: global(defs, "AIData", "StructuresWealthyRate")
+                .unwrap_or(a.structures_wealthy_rate),
         };
         out.production = crate::production::ProductionSettings {
             min_low_energy_speed: global(defs, "GameData", "MinLowEnergyProductionSpeed").unwrap_or(0.0),
@@ -465,6 +502,7 @@ impl Templates {
         };
         out.build = BuildSettings {
             height_variation: global(defs, "GameData", "AllowedHeightVariationForBuilding").unwrap_or(0.0),
+            supply_border: global(defs, "GameData", "SupplyBuildBorder").unwrap_or(0.0),
             min_edge_distance: global(defs, "GameData", "MinDistFromEdgeOfMapForBuild").unwrap_or(0.0),
         };
         for b in defs.all("GameData", "") {

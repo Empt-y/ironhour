@@ -71,10 +71,8 @@ fn script_requested_building_uses_a_dozer_and_pays_once() {
                 template: "Barracks".into(),
                 position: [400.0, 400.0],
                 angle: 0.0,
-                object: None,
                 priority: true,
-                automatic: false,
-                remaining: 1,
+                ..Default::default()
             }],
             ..Default::default()
         },

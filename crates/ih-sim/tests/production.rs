@@ -109,9 +109,10 @@ fn script_team_work_orders_use_factory_production_and_assign_members() {
     assert_eq!(soldiers(&s).len(), 4);
     assert_eq!(s.money(1), 200);
     let engine = s.script_engine.as_ref().unwrap();
-    assert_eq!(engine.counters["Creations"].value, 2, "creation hooks have independent one-shot state");
+    assert_eq!(engine.counters["Creations"].value, 1, "a one-shot event script switches off for every team");
     assert_eq!(engine.counters["GenericRuns"].value, 2, "generic one-shots run independently per team");
-    assert!(engine.teams.values().all(|t| t.ready && t.pending.is_empty() && t.members.len() == 2));
+    assert!(engine.build_queue.is_empty() && engine.ready_queue.is_empty());
+    assert!(engine.teams.values().all(|t| t.ready && t.members.len() == 2));
     assert!(engine.teams[&1].members.is_disjoint(&engine.teams[&2].members));
 }
 
@@ -330,6 +331,25 @@ fn a_queue_exit_spaces_out_a_batch_and_a_door_delays_the_exit() {
     s.enqueue(1, Command::Produce { factory: d, template: "Soldier".into() }).unwrap();
     // Built on frame 60; the door opens for 15 frames and the unit leaves on the 16th.
     assert_eq!(until_soldier(&mut s, 200), Some(76));
+}
+
+#[test]
+fn a_factory_without_an_exit_takes_no_orders() {
+    use ih_sim::production::CanMake;
+    let mut defs = Definitions::default();
+    defs.add_document(ih_ini::parse(INI));
+    defs.add_document(ih_ini::parse(b"Object Airfield\nKindOf = STRUCTURE IMMOBILE\nCommandSet = BarracksSet\nBehavior = ProductionUpdate PU\nEnd\nEnd\n"));
+    let mut s = Simulation::new(sim().map.clone(), Arc::new(Templates::from_definitions(&defs)), 1);
+    s.spawn("Barracks", [300.0, 300.0], 1).unwrap();
+    s.spawn("PowerPlant", [500.0, 500.0], 1).unwrap();
+    let airfield = s.spawn("Airfield", [400.0, 500.0], 1).unwrap();
+    s.player(1).deposit(1000);
+    assert_eq!(s.can_make_unit(airfield, "Soldier"), CanMake::ParkingPlacesFull);
+    s.enqueue(0, Command::Produce { factory: airfield, template: "Soldier".into() }).unwrap();
+    for _ in 0..200 {
+        s.step();
+    }
+    assert_eq!((s.money(1), soldiers(&s).len()), (1000, 0));
 }
 
 #[test]

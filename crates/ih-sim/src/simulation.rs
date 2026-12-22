@@ -390,6 +390,8 @@ pub struct Simulation {
     /// The map and skirmish scripts (`script_engine`).
     pub script_engine: Option<crate::script_engine::ScriptEngine>,
     pub match_state: Option<crate::match_state::MatchState>,
+    /// The computer players (`PLAYER_COMPUTER`), from the script engine's players.
+    pub ai_players: std::collections::BTreeSet<u32>,
 }
 impl Simulation {
     pub fn new(map: Arc<Map>, templates: Arc<Templates>, seed: u32) -> Self {
@@ -516,6 +518,7 @@ impl Simulation {
             notices: Vec::new(),
             script_engine: None,
             match_state: None,
+            ai_players: Default::default(),
         }
     }
     pub fn spawn(&mut self, name: &str, p: [f32; 2], owner: u32) -> Result<u32, SimError> {
@@ -1451,6 +1454,17 @@ impl Simulation {
             && o.slide == [0.0; 2]
             && p.current_overlap == 0
             && p.previous_overlap == 0;
+        // isVerySmall3D; a working drone is spared.
+        let killed = p.data.kill_at_rest
+            && p.vel.iter().all(|v| v.abs() < 0.01)
+            && o.layer == 0
+            && o.position[2] - ground <= 0.0
+            && (o.dead
+                || o.disabled.has(DisabledReason::Unmanned)
+                || !self.templates.objects[&o.template].has_kind("DRONE"));
+        if killed {
+            self.kill(id, crate::body::DAMAGE_UNRESISTABLE, crate::body::DEATH_NORMAL);
+        }
         if resting { FOREVER } else { 1 }
     }
     /// `setWakeFrame(UPDATE_SLEEP_NONE)` after a force from another module: the
@@ -1632,6 +1646,15 @@ impl Simulation {
         let Some(l) = t.locomotor().and_then(|n| self.templates.locomotors.get(n)) else { return };
         let radii = (t.number("GeometryMajorRadius", 5.0) * t.number("Scale", 1.0), t.collision_radius(), t.radius());
         let tr = &mut o.traffic;
+        if l.surface_movement() && o.target.is_some() && ih_math::length(o.velocity) < 0.02 {
+            tr.stalled += 1;
+            if tr.stalled > traffic::GRIDLOCK {
+                tr.stalled = 0;
+                tr.ignore_until = self.frame + traffic::GRIDLOCK_PASS;
+            }
+        } else {
+            tr.stalled = 0;
+        }
         if tr.is_blocked {
             o.blocked_frames = o.blocked_frames.saturating_add(1);
         } else {
@@ -1801,12 +1824,15 @@ impl Simulation {
         let dz = self.grid.height_at(&self.map, Waypoint { position: to, layer }) - from[2];
         body.bottom += dz.min(0.0);
         body.top += dz.max(0.0);
+        // `m_ignoreCollisionsUntil`, on either side.
+        let ignored = self.objects[&id].traffic.ignore_until > self.frame;
+        let ignoring = |c: u32| ignored || self.objects.get(&c).is_some_and(|o| o.traffic.ignore_until > self.frame);
         let others: Vec<Collider> =
             // Structures are kept out of by their obstacle cells (and fixInvalidPosition):
             // AI units get no collision force from them (`processCollision`).
             self.nearby(id, ih_math::length(velocity))
                 .into_iter()
-                .filter(|c| !c.immobile && !self.crush_pair(id, c.id))
+                .filter(|c| !c.immobile && !self.crush_pair(id, c.id) && !ignoring(c.id))
                 .collect();
         let clip = |start: Collider, v: [f32; 2]| {
             let mut fraction = 1.0f32;
@@ -2552,6 +2578,9 @@ impl Simulation {
                 h.text(&base.defense);
                 h.float(base.defense_extra);
                 h.u32(base.front_count);
+                h.u32(base.warehouse.unwrap_or(0));
+                h.u32(base.dozer_order.map_or(0, |(factory, _)| factory));
+                h.u32(base.dozer_order.map_or(0, |(_, production)| production));
                 h.u32(base.flank_count);
                 h.u64(base.buildings.len() as u64);
                 for b in &base.buildings {
@@ -2563,7 +2592,7 @@ impl Simulation {
                     h.u32(b.object.unwrap_or(0));
                     h.u32(b.priority as u32);
                     h.u32(b.automatic as u32);
-                    h.u32(b.remaining as u32);
+                    h.u32(b.lost_frame);
                 }
             }
             for (name, player) in &e.player_names {
@@ -2697,7 +2726,7 @@ impl Simulation {
                 h.float(v);
             }
             let tr = &o.traffic;
-            h.u32(u32::from(tr.is_blocked) | u32::from(tr.stuck) << 1);
+            h.u32(u32::from(tr.is_blocked) | u32::from(tr.stuck) << 1 | tr.stalled << 2);
             h.u32(tr.ignore_until);
             h.u32(o.ai.move_out.as_ref().map_or(0, |m| m.until));
             for v in o.ai.move_out.as_ref().and_then(|m| m.resume_target).unwrap_or([f32::NAN; 2]) {
@@ -3493,7 +3522,7 @@ fn steer(
     };
     let before = [body.position[0], body.position[1]];
     let z = heights(grid, map, before, layer);
-    let slide = body.move_towards_position(l, goal, remaining + extra, speed, blocked, &valid, z);
+    let slide = body.move_towards_position(l, goal, remaining + extra, speed, blocked, &valid, o.dozer.is_some(), z);
     // Turning about an off-centre pivot moves the body; that motion goes through
     // the same collision clipping as the rest of this frame's displacement.
     let pivot = [o.position[0] - before[0], o.position[1] - before[1]];
@@ -3792,6 +3821,34 @@ End
         assert_eq!(s.objects[&1].traffic_repaths, 0);
         assert!((s.objects[&1].position[1] - snapped(&s, 1, [0.0, 175.0])[1]).abs() < 0.5);
     }
+    /// Tanks parked in a lane one tank wide, each ordered through the next.
+    #[test]
+    fn units_waiting_for_each_other_get_through() {
+        let mut s = traffic_sim();
+        let places = [[80.0, 100.0], [102.0, 100.0], [102.0, 122.0], [80.0, 122.0]];
+        let ids: Vec<u32> = places.iter().map(|p| s.spawn("Tank", *p, 0).unwrap()).collect();
+        s.step();
+        for (i, id) in ids.iter().enumerate() {
+            let next = places[(i + 1) % 4];
+            // Straight at the next one, without the detours a planned path takes.
+            let layer = 0;
+            let o = s.objects.get_mut(id).unwrap();
+            let from = [o.position[0], o.position[1]];
+            o.angle = ih_math::atan2(next[1] - from[1], next[0] - from[0]);
+            o.ai.begin(AiState::MoveTo, 1);
+            o.path = [from, next].map(|position| Waypoint { position, layer }).into();
+            o.target = Some(next);
+            o.last_repath = 1_000_000;
+            s.wake_ai(*id);
+        }
+        for _ in 0..600 {
+            s.step();
+        }
+        for (i, id) in ids.iter().enumerate() {
+            assert!(s.objects[id].target.is_none(), "tank {i} never arrived: {:?}", s.objects[id].position);
+        }
+    }
+
     #[test]
     fn head_on_units_yield_and_replay_without_overlap() {
         let mut a = traffic_sim();

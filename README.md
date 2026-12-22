@@ -20,12 +20,17 @@ review checklist.
 
 M5 now has deterministic combat and economy logic slices (with gameplay and
 visual gaps recorded in PORTING.md). M6's interface/audio slice is implemented:
-original WND menus start a sandbox skirmish with loading and score screens,
+original WND menus start a skirmish with loading and score screens,
 faction control bars, command buttons, hotkeys, cursors and saved options.
 UI clicks, positional sounds, unit responses, EVA, ambient/movement loops,
 streaming dialogue and shell/faction music use mounted game assets.
 Stock and Contra menu-to-game smoke checks pass. Remaining gameplay dependencies
-and human review items are recorded in PORTING.md. Script execution and skirmish AI are M7.
+and human review items are recorded in PORTING.md.
+
+M7 runs the game's own skirmish scripts: all twelve generals build bases, train
+and send teams, buy their powers and play matches to a result at every difficulty.
+Aircraft from airfields, unit special abilities and superweapon effects that need
+them are not simulated yet and belong to M8, with the rest of the stock coverage.
 
 ## You need the game
 

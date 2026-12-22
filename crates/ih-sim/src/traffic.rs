@@ -8,6 +8,12 @@ use crate::{
 };
 
 pub const REPATH_DELAY: u32 = 30;
+/// Frames without progress after which a ground unit passes through the others for
+/// `GRIDLOCK_PASS` frames. The original lets bodies overlap (near goals, when
+/// crossing, for `m_ignoreCollisionsUntil`), which dissolves gridlocks; bodies here
+/// do not, so a ring of units waiting for each other would never clear.
+pub const GRIDLOCK: u32 = 150;
+pub const GRIDLOCK_PASS: u32 = 60;
 pub const CONTACT_GAP: f32 = 0.02;
 
 #[derive(Clone, Copy, Debug)]
@@ -355,6 +361,8 @@ pub struct TrafficState {
     pub bump_speed_limit: f32,
     /// `m_ignoreCollisionsUntil`.
     pub ignore_until: u32,
+    /// Frames under orders to move without moving (see `GRIDLOCK`).
+    pub stalled: u32,
 }
 impl Default for TrafficState {
     fn default() -> Self {
@@ -364,6 +372,7 @@ impl Default for TrafficState {
             max_blocked_speed: FAST_AS_POSSIBLE,
             bump_speed_limit: FAST_AS_POSSIBLE,
             ignore_until: 0,
+            stalled: 0,
         }
     }
 }

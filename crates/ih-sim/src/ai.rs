@@ -61,6 +61,9 @@ pub struct AiMachine {
     pub attack: Option<crate::attack::AttackMachine>,
     /// `m_lastCommandSource == CMD_FROM_AI`.
     pub cmd_from_ai: bool,
+    /// `m_attitude` of a computer player's unit, from its team: -2 (asleep) to 2
+    /// (aggressive). Hashed with the teams.
+    pub attitude: i32,
     /// `AIIdleState` and the mood-check timer (`targeting`).
     pub idle: crate::targeting::IdleState,
     /// The guard machine (`guard`).

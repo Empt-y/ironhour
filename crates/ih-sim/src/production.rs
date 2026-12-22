@@ -226,6 +226,7 @@ pub enum CanMake {
     NoMoney,
     QueueFull,
     MaxedOut,
+    ParkingPlacesFull,
 }
 
 /// `Object::getTransformMatrix` applied to a point: rotation about z, then translation.
@@ -381,6 +382,11 @@ impl Simulation {
             && p.queue.len() as u32 >= p.data.max_queue
         {
             return CanMake::QueueFull;
+        }
+        // Airfields have no working exit until `ParkingPlaceBehavior` is ported:
+        // no parking place is ever free, rather than taking the money for nothing.
+        if f.production.is_some() && f.exit.is_none() && !t.has_kind("STRUCTURE") {
+            return CanMake::ParkingPlacesFull;
         }
         if self.cost_to_build(t, f.owner) > self.money(f.owner) {
             return CanMake::NoMoney;

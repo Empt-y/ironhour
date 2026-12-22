@@ -204,7 +204,21 @@ impl ShellData {
     /// `Multiplayer.ini`), maps from the map cache.
     pub fn load(defs: &ih_ini::definitions::Definitions, map_cache_bytes: Option<&[u8]>) -> Self {
         let mut d = ShellData::default();
-        for b in defs.ordered("PlayerTemplate") {
+        // PopulatePlayerTemplateComboBox leaves out the locked generals
+        // (`StartsEnabled = no` in ChallengeMode.ini: the boss).
+        let mut locked = vec![];
+        for data in defs.ordered("ChallengeGenerals") {
+            data.walk(&mut |b, _| {
+                let get = |k: &str| b.fields().filter(|f| f.name == k).last().and_then(|f| f.values().first().cloned());
+                if let Some(template) = get("PlayerTemplate") {
+                    locked.retain(|t| *t != template);
+                    if get("StartsEnabled").is_some_and(|v| v.eq_ignore_ascii_case("no")) {
+                        locked.push(template);
+                    }
+                }
+            });
+        }
+        for b in defs.ordered("PlayerTemplate").filter(|b| !locked.contains(&bname(b))) {
             let get = |k: &str| b.fields().filter(|f| f.name == k).last().and_then(|f| f.values().first().cloned());
             if get("PlayableSide").is_some_and(|v| v.eq_ignore_ascii_case("yes"))
                 && get("Side").is_some_and(|s| !s.eq_ignore_ascii_case("Observer"))
@@ -855,6 +869,19 @@ END
             limit_superweapons: false,
             player_name: "Player".into(),
         }
+    }
+
+    #[test]
+    fn locked_generals_are_not_offered_as_sides() {
+        let mut defs = ih_ini::definitions::Definitions::default();
+        defs.add_document(ih_ini::parse(
+            b"PlayerTemplate FactionA\nSide = A\nPlayableSide = Yes\nEnd\n\
+PlayerTemplate FactionBoss\nSide = Boss\nPlayableSide = Yes\nEnd\n\
+ChallengeGenerals\nGeneralPersona0\nStartsEnabled = yes\nPlayerTemplate = FactionA\nEnd\n\
+GeneralPersona1\nStartsEnabled = no\nPlayerTemplate = FactionBoss\nEnd\nEnd\n",
+        ));
+        let data = ShellData::load(&defs, None);
+        assert_eq!(data.sides.len(), 1);
     }
 
     #[test]
