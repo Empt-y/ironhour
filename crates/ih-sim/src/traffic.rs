@@ -115,7 +115,8 @@ impl Collider {
             angle: o.angle,
             priority: s.priority,
             moving: o.target.is_some() && !o.disabled.any(),
-            enabled: s.collides,
+            // The dead hold nobody up (`isAiInDeadState` in `blockedBy`).
+            enabled: s.collides && !o.ai.dead,
             immobile: s.immobile,
         }
     }

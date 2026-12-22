@@ -1,0 +1,83 @@
+# An American airfield (1) builds a Comanche (146) and two Raptors (147, 148;
+# the map's own objects come first). The Raptors are sent at a Chinese power
+# plant (2) while parked: they taxi out, take off side by side, fire their
+# missiles, return, land, taxi back and reload; one then guards. The Comanche
+# is damaged, lands beside the airfield, is repaired and lifts off again.
+map = "Tournament Desert"
+seed = 7
+frames = 4500
+
+[[spawn]]
+template = "AmericaAirfield"
+position = [900.0, 900.0]
+owner = 1
+
+[[spawn]]
+template = "ChinaPowerPlant"
+position = [2300.0, 1000.0]
+owner = 2
+
+[[spawn]]
+template = "AmericaPowerPlant"
+position = [900.0, 1300.0]
+owner = 1
+
+[[commands]]
+frame = 0
+kind = "deposit"
+player = 1
+amount = 20000
+
+[[commands]]
+frame = 5
+kind = "produce"
+factory = 1
+template = "AmericaVehicleComanche"
+
+[[commands]]
+frame = 5
+kind = "produce"
+factory = 1
+template = "AmericaJetRaptor"
+
+[[commands]]
+frame = 5
+kind = "produce"
+factory = 1
+template = "AmericaJetRaptor"
+
+[[commands]]
+frame = 900
+kind = "move"
+object = 146
+target = [1500.0, 1200.0]
+
+[[commands]]
+frame = 1300
+kind = "damage"
+object = 146
+amount = 100.0
+
+[[commands]]
+frame = 1400
+kind = "enter"
+object = 146
+target = 1
+
+[[commands]]
+frame = 2050
+kind = "attack"
+object = 147
+target = 2
+
+[[commands]]
+frame = 2060
+kind = "attack"
+object = 148
+target = 2
+
+[[commands]]
+frame = 3300
+kind = "guard"
+object = 147
+position = [1700.0, 1000.0]

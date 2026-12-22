@@ -1,0 +1,71 @@
+# Two MIGs (146, 147) of a Chinese airfield (1). The first is sent out; the
+# airfield is destroyed behind it, with the second still parked. The survivor
+# comes back, circles the ruin losing health, and lands at a new airfield; it
+# is then shot down over the desert.
+map = "Tournament Desert"
+seed = 7
+frames = 4500
+
+[[spawn]]
+template = "ChinaAirfield"
+position = [900.0, 900.0]
+owner = 1
+
+[[spawn]]
+template = "AmericaPowerPlant"
+position = [2300.0, 1000.0]
+owner = 2
+
+[[spawn]]
+template = "ChinaPowerPlant"
+position = [900.0, 1300.0]
+owner = 1
+
+[[commands]]
+frame = 0
+kind = "deposit"
+player = 1
+amount = 20000
+
+[[commands]]
+frame = 5
+kind = "produce"
+factory = 1
+template = "ChinaJetMIG"
+
+[[commands]]
+frame = 5
+kind = "produce"
+factory = 1
+template = "ChinaJetMIG"
+
+[[commands]]
+frame = 1500
+kind = "attack"
+object = 146
+target = 2
+
+[[commands]]
+frame = 1750
+kind = "damage"
+object = 1
+amount = 100000.0
+
+[[commands]]
+frame = 2300
+kind = "spawn"
+template = "ChinaAirfield"
+position = [1000.0, 2000.0]
+owner = 1
+
+[[commands]]
+frame = 3400
+kind = "move"
+object = 146
+target = [1500.0, 1500.0]
+
+[[commands]]
+frame = 3700
+kind = "damage"
+object = 146
+amount = 100000.0

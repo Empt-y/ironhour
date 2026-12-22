@@ -1658,6 +1658,20 @@ impl ApplicationHandler for App {
                                 .filter(|o| armed(o))
                                 .map(|&object| ih_sim::Command::AttackPosition { object, target })
                                 .collect()
+                        } else if let Some(field) = under
+                            && s.selected.iter().any(|&o| sim.can_land_at(o, field))
+                        {
+                            // One's own airfield: aircraft land there, the rest move.
+                            s.selected
+                                .iter()
+                                .map(|&object| {
+                                    if sim.can_land_at(object, field) {
+                                        ih_sim::Command::Enter { object, target: field }
+                                    } else {
+                                        ih_sim::Command::Move { object, target }
+                                    }
+                                })
+                                .collect()
                         } else if let [object] = s.selected[..] {
                             vec![ih_sim::Command::Move { object, target }]
                         } else {

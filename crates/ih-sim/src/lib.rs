@@ -1,10 +1,12 @@
 //! Headless 30 Hz logic. The renderer/client never participate in state updates.
 pub mod ai;
+pub mod airfield;
 pub mod attack;
 pub mod body;
 pub mod bridges;
 pub mod construction;
 pub mod contain;
+pub mod crash;
 pub mod crates;
 pub mod death;
 pub mod disabled;
@@ -13,6 +15,7 @@ pub mod fx;
 pub mod goals;
 pub mod group;
 pub mod guard;
+pub mod jets;
 pub mod locomotion;
 pub mod map_objects;
 pub mod match_state;

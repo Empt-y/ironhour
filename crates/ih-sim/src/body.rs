@@ -343,6 +343,8 @@ pub enum DieKind {
     Destroy(DieMux),
     /// `SlowDeathBehavior` (`death`).
     SlowDeath(Box<crate::death::SlowDeathData>),
+    /// `InstantDeathBehavior` (`death`).
+    InstantDeath(Box<crate::death::InstantDeathData>),
     /// `CreateObjectDie`: an object creation list, optionally passing on the damage taken.
     CreateObject { mux: DieMux, ocl: String, transfer_health: bool },
     /// `CreateCrateDie`: `CrateData` names, tried in order (`crates`).
@@ -354,6 +356,9 @@ impl DieKind {
     pub fn from_module(class: &str, block: &ih_ini::Block, templates: &crate::templates::Templates) -> Option<Self> {
         match class {
             "DestroyDie" => Some(DieKind::Destroy(DieMux::parse(block))),
+            "InstantDeathBehavior" => {
+                Some(DieKind::InstantDeath(Box::new(crate::death::InstantDeathData::parse(block))))
+            }
             "CreateObjectDie" => {
                 let get = |k: &str| block.fields().filter(|f| f.name == k).last().map(|f| f.values());
                 Some(DieKind::CreateObject {
@@ -372,10 +377,17 @@ impl DieKind {
                     .filter_map(|f| f.values().first().cloned())
                     .collect(),
             }),
-            "SlowDeathBehavior" => {
+            "SlowDeathBehavior" | "JetSlowDeathBehavior" | "HelicopterSlowDeathBehavior" => {
                 Some(DieKind::SlowDeath(Box::new(crate::death::SlowDeathData::parse(block, &|kind, name| {
                     templates.effects.contains(&(kind.to_string(), name.to_string()))
                 }))))
+                .map(|d| match d {
+                    DieKind::SlowDeath(mut s) => {
+                        s.crash = crate::crash::CrashData::from_module(class, block).map(Box::new);
+                        DieKind::SlowDeath(s)
+                    }
+                    d => d,
+                })
             }
             _ => None,
         }
@@ -619,7 +631,7 @@ impl Simulation {
             .filter_map(|(i, m)| match (&m.die, m.kind) {
                 (Some(d), _) => Some((i, Some(d.clone()))),
                 // OpenContain is a die module too.
-                (None, ModuleKind::Contain) => Some((i, None)),
+                (None, ModuleKind::Contain | ModuleKind::Parking) => Some((i, None)),
                 _ => None,
             })
             .collect();
@@ -628,13 +640,19 @@ impl Simulation {
             let Some(o) = self.objects.get(&id) else { return };
             let status = o.status;
             let Some(d) = d else {
-                self.contain_on_die(id);
+                if o.modules[i].kind == ModuleKind::Parking {
+                    self.kill_parked(id);
+                } else {
+                    self.contain_on_die(id);
+                }
                 continue;
             };
             match d {
                 DieKind::Destroy(mux) if mux.applies(info.death_type, status) => self.destroy_object(id),
                 DieKind::Destroy(_) => {}
                 DieKind::SlowDeath(_) => self.slow_death_on_die(id, i, info),
+                DieKind::InstantDeath(d) if d.mux.applies(info.death_type, status) => self.instant_death(id, &d),
+                DieKind::InstantDeath(_) => {}
                 DieKind::CreateObject { mux, ocl, transfer_health } if mux.applies(info.death_type, status) => {
                     let dealer = Some(info.source).filter(|s| self.objects.contains_key(s));
                     let made = self.create_ocl(&ocl, id, dealer);
@@ -700,8 +718,10 @@ pub fn module_kind(m: &crate::templates::ModuleDef) -> Option<ModuleKind> {
         return Some(ModuleKind::Body);
     }
     match m.class.as_str() {
-        "DestroyDie" | "CreateObjectDie" | "CreateCrateDie" | "FXListDie" => Some(ModuleKind::Die),
-        "SlowDeathBehavior" => Some(ModuleKind::SlowDeath),
+        "DestroyDie" | "InstantDeathBehavior" | "CreateObjectDie" | "CreateCrateDie" | "FXListDie" => {
+            Some(ModuleKind::Die)
+        }
+        "SlowDeathBehavior" | "JetSlowDeathBehavior" | "HelicopterSlowDeathBehavior" => Some(ModuleKind::SlowDeath),
         _ => None,
     }
 }

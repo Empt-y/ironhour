@@ -177,6 +177,24 @@ impl SimDrawables {
             Some(DamageState::Rubble) => f.insert("RUBBLE".into()),
             _ => false,
         };
+        // ProductionUpdate::updateDoors.
+        for (i, d) in o.production.iter().flat_map(|p| &p.doors).enumerate() {
+            let state = match () {
+                _ if d.opened != 0 => "OPENING",
+                _ if d.wait_open != 0 => "WAITING_OPEN",
+                _ if d.closed != 0 => "CLOSING",
+                _ => continue,
+            };
+            f.insert(format!("DOOR_{}_{state}", i + 1));
+        }
+        if let Some(j) = &o.jet {
+            if j.allow_air && o.physics.vel != [0.0; 3] {
+                f.insert("JETEXHAUST".into());
+            }
+            if j.afterburner {
+                f.insert("JETAFTERBURNER".into());
+            }
+        }
         f
     }
 
@@ -212,7 +230,7 @@ impl SimDrawables {
             let speed = Vec3::new(o.physics.vel[0], o.physics.vel[1], 0.0).length();
             let previous = Vec3::from(o.previous_position);
             let current = Vec3::from(o.position);
-            let p = previous.lerp(current, alpha.clamp(0.0, 1.0));
+            let p = previous.lerp(current, alpha.clamp(0.0, 1.0)) + Vec3::Z * parked_lift(sim, o);
             // applyPhysicsXform, stepped once per logic frame and interpolated.
             if entry.stepped != Some(sim.frame) {
                 let x = chassis_step(sim, o, &mut entry.loco, &mut self.rng);
@@ -264,6 +282,17 @@ impl SimDrawables {
     }
 }
 
+/// How far a jet on or near the ground is drawn above its place, so that its
+/// wheels touch (`JetAIUpdate`'s `MinHeight`).
+fn parked_lift(sim: &Simulation, o: &ih_sim::simulation::Object) -> f32 {
+    let Some(j) = o.jet.as_ref().filter(|_| !o.dead) else { return 0.0 };
+    let at = ih_sim::terrain::Waypoint { position: [o.position[0], o.position[1]], layer: o.layer };
+    let height = (o.position[2] - sim.grid.height_at(&sim.map, at)).max(0.0);
+    let deck = sim.objects.get(&j.producer).and_then(|f| f.parking.as_ref()).map_or(0.0, |p| p.data.deck_offset);
+    let near = j.state.is_some() || !j.allow_air || height == 0.0;
+    if near { (j.data.min_height + deck - height).max(0.0) } else { 0.0 }
+}
+
 /// What the truck wheels read from the logic object this frame.
 fn truck_motion(sim: &Simulation, o: &ih_sim::simulation::Object) -> crate::truck::TruckMotion {
     let v = o.physics.vel;
@@ -291,7 +320,7 @@ fn chassis_step(
 ) -> crate::chassis::Xform {
     use ih_sim::simulation::ModuleKind;
     let t = &sim.templates.objects[&o.template];
-    let Some(l) = t.locomotor().and_then(|n| sim.templates.locomotors.get(n)) else { return Default::default() };
+    let Some(l) = sim.active_locomotor(o) else { return Default::default() };
     let held = o.disabled.mask & (1 << ih_sim::disabled::DisabledReason::Held as u32) != 0;
     let has = |k| o.modules.iter().any(|m| m.kind == k);
     if held || !has(ModuleKind::Steering) || !has(ModuleKind::Physics) {

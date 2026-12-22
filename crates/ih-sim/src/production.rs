@@ -9,7 +9,7 @@
 //! `GameLogic/Object/Update/ProductionExitUpdate/{Default,Queue,SupplyCenter}ProductionExitUpdate.cpp`.
 //!
 //! Not ported yet: upgrades in the queue, handicaps and faction cost or time
-//! changes (all 1), parking places, sold factories, `SpawnPointProductionExitUpdate`
+//! changes (all 1), sold factories, `SpawnPointProductionExitUpdate`
 //! (needs bones), airborne creation's starting force, power bonuses from
 //! upgrades and disabled power plants, max-simultaneous link keys, script-disabled
 //! factories, and player types (every player is human, so `ONLY_BY_AI` units
@@ -111,6 +111,8 @@ pub struct Door {
     pub opened: u32,
     pub wait_open: u32,
     pub closed: u32,
+    /// `m_holdOpen`: an aircraft has the parking place behind it.
+    pub hold_open: bool,
 }
 
 /// `ProductionEntry` for a unit.
@@ -150,6 +152,8 @@ pub enum ExitKind {
     Default,
     Queue,
     SupplyCenter,
+    /// `ParkingPlaceBehavior` (`airfield`).
+    Parking,
 }
 
 /// A production exit module (`ExitInterface`).
@@ -171,6 +175,7 @@ impl Exit {
             "DefaultProductionExitUpdate" => ExitKind::Default,
             "QueueProductionExitUpdate" => ExitKind::Queue,
             "SupplyCenterProductionExitUpdate" => ExitKind::SupplyCenter,
+            "ParkingPlaceBehavior" => ExitKind::Parking,
             _ => return None,
         };
         let mut e = Self {
@@ -213,6 +218,8 @@ impl Exit {
     fn reserve(&self) -> Option<u32> {
         match self.kind {
             ExitKind::Queue => (self.burst > 0 || self.current_delay == 0).then_some(0),
+            // Reserved with the parking places (`reserve_parking_door`).
+            ExitKind::Parking => None,
             _ => Some(0),
         }
     }
@@ -378,13 +385,16 @@ impl Simulation {
         if !found || !self.can_build(t, f.owner) {
             return CanMake::NoPrereq;
         }
+        if f.parking.is_some() && !t.has_kind("STRUCTURE") && !self.has_space_for(factory, t) {
+            return CanMake::ParkingPlacesFull;
+        }
         if let Some(p) = &f.production
             && p.queue.len() as u32 >= p.data.max_queue
         {
             return CanMake::QueueFull;
         }
-        // Airfields have no working exit until `ParkingPlaceBehavior` is ported:
-        // no parking place is ever free, rather than taking the money for nothing.
+        // Without a working exit (aircraft carriers, `FlightDeckBehavior`) there is
+        // never room, rather than taking the money for nothing.
         if f.production.is_some() && f.exit.is_none() && !t.has_kind("STRUCTURE") {
             return CanMake::ParkingPlacesFull;
         }
@@ -406,6 +416,14 @@ impl Simulation {
             }
             return Err(SimError(format!("object {factory} cannot make {unit}: {can:?}")));
         }
+        // An aircraft's parking place is taken now, not when it is finished.
+        let mut door = None;
+        if self.objects[&factory].parking.is_some() {
+            door = self.reserve_parking_door(factory, unit);
+            if door.is_none() {
+                return Err(SimError(format!("object {factory} has no parking place for {unit}")));
+            }
+        }
         let owner = self.objects[&factory].owner;
         let cost = self.cost_to_build(&self.templates.objects[unit], owner);
         self.player(owner).withdraw(cost);
@@ -421,7 +439,7 @@ impl Simulation {
             percent: 0.0,
             total,
             produced: 0,
-            door: None,
+            door,
         });
         Ok(id)
     }
@@ -433,6 +451,9 @@ impl Simulation {
         let Some(p) = o.production.as_mut() else { return Err(SimError(format!("object {factory} cannot produce"))) };
         let Some(i) = p.queue.iter().position(|e| e.id == production && !e.upgrade) else { return Ok(()) };
         let e = p.queue.remove(i).unwrap();
+        if let Some(door) = e.door {
+            self.unreserve_parking_door(factory, door);
+        }
         let cost = self.cost_to_build(&self.templates.objects[&e.template], owner);
         self.player(owner).deposit(cost);
         Ok(())
@@ -462,6 +483,20 @@ impl Simulation {
         1
     }
 
+    /// `setHoldDoorOpen`: a held door opens and stays open.
+    pub(crate) fn hold_door_open(&mut self, id: u32, door: u32, hold: bool) {
+        let now = self.frame;
+        let Some(d) =
+            self.objects.get_mut(&id).and_then(|o| o.production.as_mut()).and_then(|p| p.doors.get_mut(door as usize))
+        else {
+            return;
+        };
+        d.hold_open = hold;
+        if hold && d.opened == 0 && d.wait_open == 0 && d.closed == 0 {
+            d.opened = now;
+        }
+    }
+
     /// `ProductionUpdate::updateDoors`.
     fn update_doors(p: &mut Production, now: u32) {
         for d in &mut p.doors {
@@ -471,11 +506,11 @@ impl Simulation {
                     d.wait_open = now;
                 }
             } else if d.wait_open != 0 {
-                if now - d.wait_open > p.data.door_wait_open {
+                if now - d.wait_open > p.data.door_wait_open && !d.hold_open {
                     d.wait_open = 0;
                     d.closed = now;
                 }
-            } else if d.closed != 0 && now - d.closed > p.data.door_closing {
+            } else if d.closed != 0 && !d.hold_open && now - d.closed > p.data.door_closing {
                 d.closed = 0;
             }
         }
@@ -529,8 +564,11 @@ impl Simulation {
             e.total - e.produced
         };
         for _ in 0..tries {
+            let needs_door = self.objects[&id].production.as_ref().unwrap().queue[0].door.is_none();
+            let parking = self.objects[&id].parking.is_some();
+            let place = if parking && needs_door { self.reserve_parking_door(id, &unit) } else { None };
             let o = self.objects.get_mut(&id).unwrap();
-            let reserve = o.exit.as_ref().unwrap().reserve();
+            let reserve = if parking { place } else { o.exit.as_ref().unwrap().reserve() };
             let p = o.production.as_mut().unwrap();
             let e = p.queue.front_mut().unwrap();
             if e.door.is_none() {
@@ -553,7 +591,8 @@ impl Simulation {
             if !animated || p.doors[door as usize].wait_open != 0 {
                 p.queue.front_mut().unwrap().door = None;
                 let production = self.objects[&id].production.as_ref().unwrap().queue.front().unwrap().id;
-                match self.exit_object(id, &unit) {
+                let exited = if parking { self.exit_airfield(id, &unit, door) } else { self.exit_object(id, &unit) };
+                match exited {
                     Ok(unit) => self.script_produced_unit(id, production, unit),
                     Err(err) => self.events.push(format!("frame {now}: {err}")),
                 }

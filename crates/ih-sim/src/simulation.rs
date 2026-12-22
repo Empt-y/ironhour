@@ -235,6 +235,8 @@ pub enum ModuleKind {
     Missile,
     /// One-shot, free-willed supply unit (`SpawnBehavior`).
     SupplySpawn,
+    /// `ParkingPlaceBehavior` (`airfield`).
+    Parking,
 }
 #[derive(Clone, Debug)]
 pub struct Module {
@@ -340,10 +342,24 @@ pub struct Object {
     pub powers: Vec<crate::sciences::Power>,
     /// The crate collide module (`crates`).
     pub crate_collide: Option<crate::crates::CrateCollide>,
+    /// An airfield's parking places and runways (`airfield`).
+    pub parking: Option<crate::airfield::Parking>,
+    /// `JetAIUpdate` state (`jets`).
+    pub jet: Option<Box<crate::jets::Jet>>,
+    /// A dying aircraft's fall (`crash`).
+    pub crash: Option<crate::crash::Crash>,
 }
 impl Object {
     pub fn is_idle(&self) -> bool {
-        !self.ai.active() && self.target.is_none()
+        !self.ai.active() && self.target.is_none() && !self.has_pending_order()
+    }
+    /// Not idle (`AIUpdateInterface::isIdle`), whether moving yet or not.
+    pub fn has_orders(&self) -> bool {
+        self.ai.active() || self.has_pending_order()
+    }
+    /// An aircraft's order waiting for it to take off (`JetAIUpdate::isIdle`).
+    pub fn has_pending_order(&self) -> bool {
+        self.jet.as_ref().is_some_and(|j| j.pending)
     }
 }
 #[derive(Debug, thiserror::Error)]
@@ -637,6 +653,8 @@ impl Simulation {
                 ModuleKind::SpecialPower
             } else if m.class == "StealthDetectorUpdate" {
                 ModuleKind::StealthDetector
+            } else if m.class == "ParkingPlaceBehavior" {
+                ModuleKind::Parking
             } else if crate::production::Exit::from_module(&m.class, &m.block).is_some() {
                 ModuleKind::ProductionExit
             } else if known.is_some_and(|d| d.tables.iter().any(|t| t.starts_with("AIUpdateModuleData::"))) {
@@ -661,6 +679,7 @@ impl Simulation {
                 self.scheduler.insert((id, index), self.frame.max(1), Phase::Normal);
             } else if kind == ModuleKind::Production
                 || kind == ModuleKind::SupplySpawn
+                || kind == ModuleKind::Parking
                 || kind == ModuleKind::Dock
                 || kind == ModuleKind::Contain
                 || kind == ModuleKind::ProductionExit && m.class == "QueueProductionExitUpdate"
@@ -749,6 +768,12 @@ impl Simulation {
             .filter(|m| m.kind == "Behavior")
             .find_map(|m| crate::contain::ContainData::from_module(&m.class, &m.block))
             .map(crate::contain::Contain::new);
+        let parking = t
+            .modules
+            .iter()
+            .find_map(|m| crate::airfield::ParkingData::from_module(&m.class, &m.block))
+            .map(crate::airfield::Parking::new);
+        let jet = crate::jets::JetData::of(t).map(|d| Box::new(crate::jets::Jet::new(d)));
         let upgrade_modules: Vec<crate::upgrades::UpgradeModuleDef> = t
             .modules
             .iter()
@@ -822,6 +847,9 @@ impl Simulation {
                 look_key: None,
                 powers,
                 crate_collide,
+                parking,
+                jet,
+                crash: None,
             },
         );
         self.stealth_created(id);
@@ -962,6 +990,9 @@ impl Simulation {
                 if !self.objects.contains_key(&object) {
                     return Err(SimError(format!("object {object} is missing")));
                 }
+                if self.jet_order(object, crate::jets::JetCommand::Idle) {
+                    return Ok(());
+                }
                 // SupplyTruckAIUpdate::privateIdle from the player (not workers).
                 let o = self.objects.get_mut(&object).unwrap();
                 if o.dozer.is_none()
@@ -1053,6 +1084,10 @@ impl Simulation {
     /// `doLocomotor` with no goal: `locoUpdate_maintainCurrentPosition`. Hovering and
     /// circling need it every frame; anything resting on the ground can sleep.
     fn idle_locomotor(&mut self, id: u32) -> u32 {
+        // An aircraft's locomotor runs at the end of its update (`jets`).
+        if self.objects[&id].jet.is_some() {
+            return 1;
+        }
         let frame = self.frame;
         let o = self.objects.get_mut(&id).unwrap();
         let t = &self.templates.objects[&o.template];
@@ -1189,6 +1224,10 @@ impl Simulation {
         ignore: Option<u32>,
     ) -> Result<(), SimError> {
         self.validate_mobile(id, false)?;
+        let order = crate::jets::JetCommand::Move { target, state, remaining: remaining.iter().copied().collect() };
+        if self.jet_order(id, order) {
+            return Ok(());
+        }
         let previous = self.objects[&id].ai.ignore_obstacle;
         self.objects.get_mut(&id).unwrap().ai.ignore_obstacle = ignore;
         let r = self.begin_move_inner(id, target, state, remaining);
@@ -1246,6 +1285,13 @@ impl Simulation {
     }
     fn begin_face(&mut self, id: u32, target: Option<[f32; 2]>, object: Option<u32>) -> Result<(), SimError> {
         self.validate_mobile(id, true)?;
+        if let Some(j) = self.jet(id) {
+            // An order to face is not kept for a parked aircraft.
+            if !j.allow_air || j.takeoff || j.landing {
+                return Err(SimError(format!("aircraft {id} is not flying")));
+            }
+            self.jet_order_ended(id);
+        }
         let o = self.objects.get_mut(&id).unwrap();
         o.ai.begin(if object.is_some() { AiState::FaceObject } else { AiState::FacePosition }, self.frame);
         o.ai.face_position = target;
@@ -1275,9 +1321,14 @@ impl Simulation {
         self.wake_ai(id);
     }
     fn end_order_inner(&mut self, id: u32, outcome: Outcome) {
-        // AIIdleState::onEnter: the goal becomes where the unit stands.
-        let (p, layer) = (self.objects[&id].position, self.objects[&id].layer);
-        self.update_goal(id, [p[0], p[1]], layer);
+        let flying = self.objects[&id].jet.is_some();
+        if flying {
+            self.jet_order_ended(id);
+        } else {
+            // AIIdleState::onEnter: the goal becomes where the unit stands.
+            let (p, layer) = (self.objects[&id].position, self.objects[&id].layer);
+            self.update_goal(id, [p[0], p[1]], layer);
+        }
         let o = self.objects.get_mut(&id).unwrap();
         if outcome == Outcome::Failure {
             self.failed_orders += 1;
@@ -1290,9 +1341,11 @@ impl Simulation {
         }
         o.target = None;
         o.path.clear();
-        o.speed = 0.0;
-        o.velocity = [0.0; 2];
-        o.physics.vel = [0.0, 0.0, o.physics.vel[2]];
+        if !flying {
+            o.speed = 0.0;
+            o.velocity = [0.0; 2];
+            o.physics.vel = [0.0, 0.0, o.physics.vel[2]];
+        }
         o.blocked_frames = 0;
         o.blocked_by = None;
         o.traffic.stuck = false;
@@ -1319,6 +1372,7 @@ impl Simulation {
             self.contain_on_delete(id);
             self.forget_cells(id);
             self.upgrades_on_delete(id);
+            self.jet_on_delete(id);
             self.remove_from_pathfind_map(id);
         }
         self.shroud_on_remove(id);
@@ -1355,7 +1409,7 @@ impl Simulation {
                     u32::MAX
                 }
                 // DisabledTypesToProcess defaults to HELD.
-                ModuleKind::Production | ModuleKind::Stealth | ModuleKind::StealthDetector => {
+                ModuleKind::Production | ModuleKind::Stealth | ModuleKind::StealthDetector | ModuleKind::Parking => {
                     1 << (DisabledReason::Held as u32)
                 }
                 ModuleKind::Stub
@@ -1397,6 +1451,7 @@ impl Simulation {
                 ModuleKind::Missile => self.missile_update(id),
                 ModuleKind::Production => self.production_update(id),
                 ModuleKind::SupplySpawn => self.supply_spawn_update(id, index),
+                ModuleKind::Parking => self.parking_update(id),
                 ModuleKind::ProductionExit => self.exit_update(id),
                 ModuleKind::Dock => self.dock_update(id),
                 ModuleKind::Contain => self.contain_update(id),
@@ -1489,6 +1544,10 @@ impl Simulation {
         }
     }
     fn update_ai(&mut self, id: u32) -> u32 {
+        if self.objects[&id].jet.is_some() {
+            self.jet_update(id);
+            return 1;
+        }
         // Workers: the AI first, then the worker machine and one of its brains.
         if self.objects[&id].dozer.as_ref().is_some_and(|d| d.worker.is_some()) {
             self.update_ai_inner(id);
@@ -1514,7 +1573,7 @@ impl Simulation {
         }
         delay
     }
-    fn update_ai_inner(&mut self, id: u32) -> u32 {
+    pub(crate) fn update_ai_inner(&mut self, id: u32) -> u32 {
         let o = &self.objects[&id];
         if o.ai.dead {
             return self.update_dead(id);
@@ -1550,6 +1609,10 @@ impl Simulation {
             AiState::Enter => return self.update_enter(id),
             AiState::Exit => return self.update_exit(id),
             AiState::Dead => return self.update_dead(id),
+            AiState::Jet => {
+                self.jet_state_update(id);
+                return 1;
+            }
             AiState::AttackObject | AiState::AttackPosition => return self.update_attack(id),
             AiState::MoveTo | AiState::FollowPath => {
                 self.repath_traffic(id);
@@ -1633,6 +1696,9 @@ impl Simulation {
             o.target = None;
             o.path.clear();
             return;
+        }
+        if self.objects[&id].jet.is_some() {
+            return self.jet_drive(id);
         }
         let t = &self.templates.objects[&self.objects[&id].template];
         if t.locomotor().and_then(|n| self.templates.locomotors.get(n)).is_none() {
@@ -1998,7 +2064,11 @@ impl Simulation {
             }
         }
         for (victim, crusher) in squished {
-            // SquishCollide: HUGE_DAMAGE_AMOUNT of DAMAGE_CRUSH.
+            // SquishCollide: HUGE_DAMAGE_AMOUNT of DAMAGE_CRUSH. A body still sinking
+            // takes no more (`attemptDamage`).
+            if self.objects[&victim].dead {
+                continue;
+            }
             self.crushed.push((self.frame, victim, crusher));
             let info = crate::body::DamageInfo::new(
                 crusher,
@@ -2126,7 +2196,7 @@ impl Simulation {
         false
     }
 
-    /// `AIUpdateInterface::blockedBy`. Dead states are not modelled.
+    /// `AIUpdateInterface::blockedBy`. The dead are no colliders (`Collider::object`).
     fn blocked_by_object(&self, a: u32, b: u32) -> bool {
         let (oa, ob) = (&self.objects[&a], &self.objects[&b]);
         let pos = [oa.position[0], oa.position[1]];
@@ -3032,6 +3102,19 @@ impl Simulation {
                     h.u32(e.produced);
                     h.u32(e.door.unwrap_or(u32::MAX));
                 }
+            }
+            // Only with aircraft, so that everything else hashes as before.
+            if let Some(p) = &o.parking {
+                p.hash(&mut h);
+                for d in o.production.iter().flat_map(|p| &p.doors) {
+                    h.u32(u32::from(d.hold_open));
+                }
+            }
+            if let Some(j) = &o.jet {
+                j.hash(&mut h);
+            }
+            if let Some(c) = &o.crash {
+                c.hash(&mut h);
             }
             h.u32(u32::from(o.dock.is_some()));
             if let Some(d) = &o.dock {
@@ -4013,7 +4096,7 @@ fn segment_in_box(a: [f32; 2], b: [f32; 2], lo: [f32; 2], hi: [f32; 2]) -> bool 
 
 /// Heights under a body: its layer's surface and, over water, the water level
 /// (`TerrainLogic::isUnderwater`, water polygon areas).
-fn heights(grid: &Terrain, map: &Map, p: [f32; 2], layer: u32) -> crate::locomotion::Heights {
+pub(crate) fn heights(grid: &Terrain, map: &Map, p: [f32; 2], layer: u32) -> crate::locomotion::Heights {
     let ground = grid.height_at(map, Waypoint { position: p, layer });
     // getWaterHandle: the highest water area over the point.
     let water = crate::navigation::water_height(map, p[0], p[1]);

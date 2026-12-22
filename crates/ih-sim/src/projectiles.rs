@@ -453,6 +453,13 @@ impl Simulation {
         if launcher == other {
             return false;
         }
+        // The airfield an intended victim is parked at, and a bomber that shots
+        // are falling behind, are flown through.
+        if self.has_reserved_space(other, victim) && self.airfield(other).is_some()
+            || self.sneaky_offset(other).is_some()
+        {
+            return false;
+        }
         let ot = &self.templates.objects[&self.objects[&other].template];
         let mut required = match self.relationship(projectile, other) {
             weapons::Relationship::Allies => weapons::COLLIDE_ALLIES,

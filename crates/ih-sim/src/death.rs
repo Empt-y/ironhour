@@ -9,8 +9,8 @@
 //! their random choices are drawn as the original draws them. The game LOD's
 //! slow-death scale is always 1 (`getSlowDeathScale` at full detail), hulk
 //! lifetime overrides and tree snags are not ported, and a flung body is given
-//! its force but no bounce model. Subclasses (helicopter, jet, battle bus,
-//! neutron missile, ...) remain stubs.
+//! its force but no bounce model. Aircraft crash on top of this (`crash`); the
+//! other subclasses (battle bus, neutron missile, ...) remain stubs.
 use crate::{
     Simulation,
     body::{DamageInfo, DieKind, DieMux},
@@ -21,6 +21,29 @@ use crate::{
 const BEGIN_MIDPOINT_RATIO: f32 = 0.35;
 const END_MIDPOINT_RATIO: f32 = 0.65;
 pub const PHASES: usize = 3;
+
+/// Die modules that see to a dead object's removal themselves.
+pub fn ends_the_dead(class: &str) -> bool {
+    matches!(
+        class,
+        "SlowDeathBehavior" | "JetSlowDeathBehavior" | "HelicopterSlowDeathBehavior" | "InstantDeathBehavior"
+    )
+}
+
+/// `InstantDeathBehaviorModuleData`: one random entry of each list, then gone.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InstantDeathData {
+    pub mux: DieMux,
+    pub fx: Vec<String>,
+    pub ocl: Vec<String>,
+    pub weapons: Vec<String>,
+}
+impl InstantDeathData {
+    pub fn parse(block: &ih_ini::Block) -> Self {
+        let list = |name: &str| block.fields().filter(|f| f.name == name).flat_map(|f| f.values()).collect();
+        Self { mux: DieMux::parse(block), fx: list("FX"), ocl: list("OCL"), weapons: list("Weapon") }
+    }
+}
 
 /// `SlowDeathBehaviorModuleData`.
 #[derive(Clone, Debug, PartialEq)]
@@ -45,6 +68,8 @@ pub struct SlowDeathData {
     pub fling_force_variance: f32,
     pub fling_pitch: f32,
     pub fling_pitch_variance: f32,
+    /// A jet's or helicopter's crash.
+    pub crash: Option<Box<crate::crash::CrashData>>,
 }
 
 /// `INI::parseDurationUnsignedInt`.
@@ -72,6 +97,7 @@ impl SlowDeathData {
             fling_force_variance: 0.0,
             fling_pitch: 0.0,
             fling_pitch_variance: 0.0,
+            crash: None,
         };
         let real = |v: &[String]| {
             v.first().and_then(|s| ih_ini::values::scan_real(s.trim_end_matches('%').as_bytes()).ok()).unwrap_or(0.0)
@@ -149,9 +175,42 @@ impl Simulation {
         }
     }
 
+    /// `InstantDeathBehavior::onDie`.
+    pub(crate) fn instant_death(&mut self, id: u32, d: &InstantDeathData) {
+        if self.has_ai(id) {
+            // Another module has already handled it.
+            if self.objects[&id].ai.dead {
+                return;
+            }
+            let o = self.objects.get_mut(&id).unwrap();
+            o.ai.dead = true;
+            o.dead = true;
+        }
+        if !d.fx.is_empty() {
+            let i = self.rng.integer(0, d.fx.len() as i32 - 1) as usize;
+            let pos = self.objects[&id].position;
+            self.play_fx(&d.fx[i], pos, Some(id), None);
+        }
+        if !d.ocl.is_empty() {
+            let i = self.rng.integer(0, d.ocl.len() as i32 - 1) as usize;
+            self.create_ocl(&d.ocl[i], id, None);
+        }
+        if !d.weapons.is_empty() {
+            let i = self.rng.integer(0, d.weapons.len() as i32 - 1) as usize;
+            if let Some(wt) = self.weapon_template(&d.weapons[i]).cloned() {
+                let at = self.objects[&id].position;
+                self.fire_weapon_template(id, &wt, None, at, false);
+            }
+        }
+        self.destroy_object(id);
+    }
+
     /// `SlowDeathBehavior::onDie` for the module at `index`.
     pub(crate) fn slow_death_on_die(&mut self, id: u32, index: usize, info: DamageInfo) {
         let Some(d) = self.slow_death_data(id, index) else { return };
+        if d.crash.as_ref().is_some_and(|c| self.crash_on_ground(id, c)) {
+            return;
+        }
         let o = &self.objects[&id];
         if !d.mux.applies(info.death_type, o.status) {
             return;
@@ -245,6 +304,9 @@ impl Simulation {
         self.objects.get_mut(&id).unwrap().modules[index].death = s;
         self.scheduler.awaken((id, index), now, wake);
         self.slow_death_phase(id, &d, 0);
+        if let Some(c) = &d.crash {
+            self.begin_crash(id, c);
+        }
     }
 
     /// `doPhaseStuff`: one random FX, OCL and weapon of the phase.
@@ -306,6 +368,9 @@ impl Simulation {
             self.slow_death_phase(id, &d, 2);
             self.destroy_object(id);
         }
+        if let Some(c) = &d.crash {
+            self.update_crash(id, c);
+        }
         1
     }
 
@@ -314,6 +379,9 @@ impl Simulation {
     pub(crate) fn update_dead(&mut self, id: u32) -> u32 {
         let infantry = self.templates.objects[&self.objects[&id].template].has_kind("INFANTRY");
         let frame = self.frame;
+        if self.objects[&id].jet.is_some() {
+            self.jet_leave_state(id);
+        }
         let o = self.objects.get_mut(&id).unwrap();
         if o.ai.state != crate::ai::AiState::Dead {
             o.ai.begin(crate::ai::AiState::Dead, frame);
@@ -334,6 +402,7 @@ impl Simulation {
                 v[1] *= k;
             }
         }
+        self.dead_locomotor(id);
         1
     }
 }

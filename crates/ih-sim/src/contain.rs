@@ -329,6 +329,9 @@ impl Simulation {
         if t.disabled.has(DisabledReason::Subdued) || ot.has_kind("STRUCTURE") || ot.has_kind("IMMOBILE") {
             return false;
         }
+        if t.parking.is_some() && ot.has_kind("AIRCRAFT") {
+            return self.can_land_at(obj, target);
+        }
         if t.contain.is_none() {
             return false;
         }
@@ -352,6 +355,10 @@ impl Simulation {
     /// `privateEnter` (`MSG_ENTER`).
     pub(crate) fn begin_enter(&mut self, id: u32, target: u32, from_ai: bool) -> Result<(), SimError> {
         self.validate_mobile_quiet(id)?;
+        if self.objects[&id].jet.is_some() {
+            self.objects.get_mut(&id).unwrap().ai.cmd_from_ai = from_ai;
+            return self.begin_landing(id, target);
+        }
         if !self.can_enter_object(id, target, false) {
             return Err(SimError(format!("object {id} cannot enter {target}")));
         }
@@ -415,7 +422,8 @@ impl Simulation {
         let radius =
             gt.number(if boxed { "GeometryMinorRadius" } else { "GeometryMajorRadius" }, 0.0) * gt.number("Scale", 1.0);
         let d2 = (o.position[0] - g.position[0]).powi(2) + (o.position[1] - g.position[1]).powi(2);
-        if d2 < radius * radius {
+        // (An airfield holds nobody: an aircraft without `JetAIUpdate` just stops there.)
+        if d2 < radius * radius && self.contain(goal).is_some() {
             self.add_to_contain(goal, id);
         }
         if self.objects[&id].ai.state == AiState::Enter {
@@ -779,7 +787,7 @@ impl Simulation {
     }
 
     /// `getSingleLogicalBonePosition`: a bone of the default model in the world.
-    fn logical_bone(&self, id: u32, name: &str) -> Option<[f32; 3]> {
+    pub(crate) fn logical_bone(&self, id: u32, name: &str) -> Option<[f32; 3]> {
         let o = &self.objects[&id];
         let p = self.templates.condition_bones.get(&o.template)?[0].get(&name.to_ascii_lowercase())?;
         Some(crate::production::transform(o.position, o.angle, *p))

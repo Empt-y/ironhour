@@ -27,6 +27,8 @@ pub enum AiState {
     FacePosition = 34,
     /// `AI_EXIT`.
     Exit = 37,
+    /// One of an aircraft's own states (`jets::JetState`).
+    Jet = 1000,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

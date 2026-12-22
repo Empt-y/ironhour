@@ -98,6 +98,9 @@ impl Simulation {
         {
             return Err(crate::SimError(format!("attack target {v} is missing")));
         }
+        if self.jet_order(id, crate::jets::JetCommand::Attack { victim, position }) {
+            return Ok(());
+        }
         let frame = self.frame;
         let o = self.objects.get_mut(&id).unwrap();
         o.ai.begin(if victim.is_some() { AiState::AttackObject } else { AiState::AttackPosition }, frame);
@@ -190,8 +193,10 @@ impl Simulation {
         let projectile = self.templates.objects[&self.objects[&id].template].has_kind("PROJECTILE");
 
         if self.out_of_ammo(id) && !projectile {
-            Ret::Failure
+            // An aircraft that has fired everything goes home: no failed order.
+            if self.objects[&id].jet.is_some() && self.out_of_base_ammo(id) { Ret::Success } else { Ret::Failure }
         } else if m.victim.is_some_and(|v| self.objects.get(&v).is_none_or(|o| o.dead)) {
+            self.jet_victim_died(id);
             Ret::Success
         } else if !self.choose_weapon(id, m.victim) {
             Ret::Failure
@@ -312,8 +317,18 @@ impl Simulation {
                 let o = self.objects.get_mut(&id).unwrap();
                 o.target = None;
                 o.path.clear();
+                self.jet_goal_none(id);
             }
-            Sub::Aim => {}
+            Sub::Aim => {
+                let m = self.machine(id);
+                if let Some(v) = m.victim {
+                    self.add_targeter(v, id, false);
+                }
+                // A turn on the spot ends; a pass at the target goes on.
+                if m.can_turn_in_place {
+                    self.jet_goal_none(id);
+                }
+            }
         }
     }
 
@@ -328,6 +343,9 @@ impl Simulation {
             .and_then(|w| self.templates.weapons.get(&w.template))
             .is_some_and(|w| w.is_contact());
         let in_range = self.in_range(id, &m);
+        if let Some(v) = m.victim {
+            self.add_targeter(v, id, true);
+        }
         self.set_machine(id, AttackMachine { can_turn_in_place: can_turn, ..m });
         if contact && in_range { Ret::Success } else { Ret::Continue }
     }
@@ -348,10 +366,22 @@ impl Simulation {
             .max(REL_THRESH);
         let t = &self.templates.objects[&o.template];
         let turn_rate = t.locomotor().and_then(|n| self.templates.locomotors.get(n)).map_or(0.0, |l| l.turn_rate);
-        if rel.abs() < aim_delta {
-            return Ret::Success;
+        // Fixed-wing aircraft fly at the target even once aligned, and on past
+        // while they fire.
+        let jet = o.jet.is_some();
+        let angle = o.angle + rel;
+        if jet && !m.can_turn_in_place {
+            self.jet_goal_point(id, target);
         }
-        if m.can_turn_in_place {
+        if rel.abs() < aim_delta {
+            let prevented = m.victim.is_some_and(|v| self.prevents_aim(v));
+            return if prevented { Ret::Continue } else { Ret::Success };
+        }
+        if jet {
+            if m.can_turn_in_place {
+                self.jet_goal_angle(id, angle);
+            }
+        } else if m.can_turn_in_place {
             let o = self.objects.get_mut(&id).unwrap();
             o.angle += rel.clamp(-turn_rate, turn_rate);
         } else {
@@ -451,8 +481,15 @@ impl Simulation {
         }
         m.prev_victim_pos = target;
         m.stop_if_in_range = true;
+        let victim = m.victim;
         self.set_machine(id, m);
-        let goal = self.choose_goal(id, [target[0], target[1]], AiState::MoveTo, true);
+        let goal = if self.objects[&id].jet.is_some() {
+            let to = self.aircraft_approach(id, victim, target);
+            self.update_goal(id, to, 0);
+            Waypoint { position: to, layer: 0 }
+        } else {
+            self.choose_goal(id, [target[0], target[1]], AiState::MoveTo, true)
+        };
         match self.route_to_waypoint(id, goal, true) {
             Ok((path, to)) => {
                 let o = self.objects.get_mut(&id).unwrap();

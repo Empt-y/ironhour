@@ -22,6 +22,8 @@ pub struct Template {
     pub weapon_sets: Vec<crate::weapons::WeaponSetDef>,
     /// `Prerequisites` (`m_prereqInfo`), in order.
     pub prerequisites: Vec<Prerequisite>,
+    /// `Locomotor` lines: each set's locomotor (the first one named), by set name.
+    pub locomotor_sets: BTreeMap<String, String>,
 }
 /// One `ProductionPrerequisite`: an `Object` line (any one of its objects) or a `Science`.
 #[derive(Clone, Debug, PartialEq)]
@@ -205,6 +207,18 @@ pub struct Locomotor {
     pub move_priority: i32,
     /// `CloseEnoughDist`.
     pub close_enough_dist: f32,
+    /// `CloseEnoughDist3D`.
+    pub close_enough_3d: bool,
+    /// `AirborneTargetingHeight`: an airborne target above this height.
+    pub airborne_targeting_height: f32,
+    /// `SlideIntoPlaceTime` in frames (`m_ultraAccurateSlideIntoPlaceFactor`).
+    pub slide_into_place: f32,
+    /// `LocomotorWorksWhenDead`.
+    pub works_when_dead: bool,
+    /// `PRECISE_Z_POS`: fly at the goal's height. Set at run time only (`jets`).
+    pub precise_z: bool,
+    /// `ULTRA_ACCURATE`. Set at run time only (`jets`).
+    pub ultra_accurate: bool,
     /// Render-only chassis motion.
     pub chassis: Chassis,
 }
@@ -344,6 +358,8 @@ pub struct Templates {
     /// Bones of containers' pristine, damaged and really damaged models
     /// (`contain`), loaded with assets.
     pub condition_bones: BTreeMap<String, crate::bridges::ConditionBones>,
+    /// Which way an airfield's bones face, by template and lower-case bone.
+    pub bone_angles: BTreeMap<String, BTreeMap<String, f32>>,
     /// `ObjectCreationList` definitions by name (`ocl`).
     pub ocls: BTreeMap<String, Vec<crate::ocl::Nugget>>,
     /// `Science` definitions (`sciences`).
@@ -428,7 +444,7 @@ impl Templates {
         let mut out = Self::from_definitions(defs);
         out.bridges = crate::bridges::load(map, defs, vfs, language)?;
         out.dock_bones = crate::bridges::dock_bones(&out, vfs, language);
-        out.condition_bones = crate::bridges::logical_bones(&out, vfs, language);
+        (out.condition_bones, out.bone_angles) = crate::bridges::logical_bones(&out, vfs, language);
         Ok(out)
     }
     pub fn from_definitions(defs: &Definitions) -> Self {
@@ -684,6 +700,12 @@ impl Templates {
                     allow_airborne_motive_force: flag("AllowAirborneMotiveForce"),
                     apply_2d_friction_when_airborne: flag("Apply2DFrictionWhenAirborne"),
                     close_enough_dist: number("CloseEnoughDist", 1.0),
+                    close_enough_3d: flag("CloseEnoughDist3D"),
+                    airborne_targeting_height: number("AirborneTargetingHeight", i32::MAX as f32),
+                    slide_into_place: crate::death::duration(number("SlideIntoPlaceTime", 0.0)) as f32,
+                    works_when_dead: flag("LocomotorWorksWhenDead"),
+                    precise_z: false,
+                    ultra_accurate: false,
                     move_priority: match fields.get("GroupMovementPriority").and_then(|v| v.first()).map(String::as_str)
                     {
                         Some("MOVES_BACK") => 0,
@@ -805,6 +827,9 @@ fn apply(t: &mut Template, items: &[Item], copied: &mut (bool, bool), warnings: 
             }
             Item::Field(f) if f.name == "Locomotor" => {
                 let v = f.values();
+                if let [set, name, ..] = v.as_slice() {
+                    t.locomotor_sets.insert(set.to_ascii_uppercase(), name.clone());
+                }
                 if v.first().is_some_and(|s| s == "SET_NORMAL") || !t.fields.contains_key("Locomotor") {
                     t.fields.insert(f.name.clone(), v);
                 }
@@ -825,7 +850,11 @@ fn apply(t: &mut Template, items: &[Item], copied: &mut (bool, bool), warnings: 
                         !m.tag.starts_with("ModuleTag_Default")
                             || !(m.class == *class
                                 || m.kind == "Body" && b.kind == "Body"
-                                || m.kind == "Draw" && b.kind == "Draw")
+                                || m.kind == "Draw" && b.kind == "Draw"
+                                // Its own way of dying replaces the default DestroyDie
+                                // (`clearCopiedFromDefaultEntries`: any die module does; for
+                                // those whose own ending is not ported it stays in place).
+                                || m.class == "DestroyDie" && crate::death::ends_the_dead(class))
                     });
                     let group = |kind: &str| match kind {
                         "Body" | "Behavior" => 0,

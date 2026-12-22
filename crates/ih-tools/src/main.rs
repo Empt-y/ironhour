@@ -647,18 +647,14 @@ fn main() -> Result<()> {
                 if !sim.events.is_empty() {
                     bail!("simulation rejected commands: {:?}", sim.events);
                 }
-                let names =
-                    scenario.spawn.iter().map(|s| s.template.clone()).chain(scenario.commands.iter().filter_map(|c| {
-                        match &c.command {
-                            ih_sim::Command::Spawn { template, .. } => Some(template.clone()),
-                            _ => None,
-                        }
-                    }));
+                // Everything on the field by then, whether spawned, built or left by a death.
+                let names: std::collections::BTreeSet<String> =
+                    sim.objects.values().map(|o| o.template.clone()).collect();
                 let draw = ih_client::sim_draw::SimDrawables::new(
                     &mut renderer,
                     &mut assets,
                     &templates,
-                    names,
+                    names.into_iter(),
                     &world.condition_flags(),
                     scene.instances.len(),
                 );

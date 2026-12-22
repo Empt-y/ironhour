@@ -90,7 +90,7 @@ impl Simulation {
                     && e.teams[&id]
                         .members
                         .iter()
-                        .any(|id| self.objects.get(id).is_some_and(|o| !o.dead && o.ai.active()))
+                        .any(|id| self.objects.get(id).is_some_and(|o| !o.dead && o.has_orders()))
                 {
                     break;
                 }

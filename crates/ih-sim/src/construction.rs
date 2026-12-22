@@ -550,6 +550,9 @@ impl Simulation {
 
     /// `aiIdle(CMD_FROM_AI)`.
     fn ai_idle(&mut self, id: u32) {
+        if self.jet_order(id, crate::jets::JetCommand::Idle) {
+            return;
+        }
         if self.objects[&id].ai.active() {
             self.end_order(id, Outcome::Interrupted);
         }
@@ -803,6 +806,7 @@ impl Simulation {
         o.construction = Some(99.9);
         o.status |= bits;
         self.sell_list.insert(0, (id, frame));
+        self.kill_parked(id);
         self.cancel_and_refund_all(id);
         if self.has_ai(id) {
             self.ai_idle(id);

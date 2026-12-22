@@ -374,8 +374,7 @@ Air locomotion (state hash v8), from `Locomotor.cpp`, `PhysicsUpdate.cpp`,
   significantly above the terrain, unless `Apply2DFrictionWhenAirborne`.
 - Flyers take straight paths (`computeQuickPath`) and are not collided with ground
   units. `map-render --at X,Y,Z` aims the camera at a height.
-- Not yet: `THRUST` (needs pitch/roll orientation), airfield take-off and landing
-  (`JetAIUpdate`), the `CIRCLE_FOR_LANDING` code path, `ULTRA_ACCURATE`, damage-state
+- Not yet: `THRUST` (needs pitch/roll orientation), the `CIRCLE_FOR_LANDING` code path, `ULTRA_ACCURATE`, damage-state
   lift, and the over-water model condition. `THRUST` and `CLIMBER` use `OTHER`.
 
 ### The map's own objects (state hash v9)
@@ -845,7 +844,7 @@ Moved to M5, because they need weapons, bodies, containers or production:
 
 - `THRUST` locomotors: every one in stock and Contra drives a projectile
   (missiles, shells, flame and toxin streams), so they come with
-  `MissileAIUpdate`. Airfield take-off and landing (`JetAIUpdate`).
+  `MissileAIUpdate`.
 - Damage-state speed penalties, bouncing and falling damage, rubble cells and
   obstacle removal on death, bridge damage, destruction and repair.
 - Incremental zone updates (obstacles change only when things are built or
@@ -899,7 +898,7 @@ From `ActiveBody.cpp`, `StructureBody.cpp`, `HighlanderBody.cpp`,
   itself; retaliation; killing pilots and garrisons and status damage; veterancy
   and upgrade armour sets; structure rubble height and its pathfinding update;
   the phases' FX, object creation lists and weapons (their random choices are
-  drawn); slow-death subclasses (helicopter, jet, battle bus and others); the
+  drawn); the battle bus's slow death (jets and helicopters: see M8); the
   game LOD's slow-death scale (always full); a bounce model for flung bodies;
   other die and damage modules. The map's own objects are still drawn by the
   static scene, so one destroyed by a command stays visible.
@@ -1191,7 +1190,7 @@ supply-centre production exits: `crates/ih-sim/src/production.rs`.
   Crusaders that drive to a rally point.
 - Not yet: upgrades in the queue, handicaps and faction cost/time changes,
   dozer construction and structures under construction, spawn-point exits
-  (bones), parking places (airfields), the airborne-creation push, power
+  (bones), the airborne-creation push, power
   bonuses and disabled power plants, sold factories, max-simultaneous link
   keys, script-disabled factories, computer players (`ONLY_BY_AI` units are
   refused), the exit path's path-through-units flag and its own state ID (it
@@ -1463,7 +1462,7 @@ half of the action machine, `isRepairMostImportant`, the bored idle state and
   health while a Power Plant sells for 400. `sim-run` prints damaged buildings
   and the sell list.
 - Not yet: mine clearing by bored dozers, bridge repair and scaffolding,
-  fortifying, selling containers (`onSelling`), killing parked aircraft and
+  fortifying, selling containers (`onSelling`), killing
   the building's own mines when sold, the engineer and hacker repair
   variants.
 
@@ -1535,7 +1534,7 @@ From `OpenContain.cpp` (`addToContain`, `removeFromContainViaIterator`,
 - Not yet: passengers firing from inside (Humvee, Battle Bus), garrisons,
   tunnels, Overlord/Helix containers, parachutes, heal containers, stealth
   garrisons, instant exits, `KeepContainerVelocityOnExit`, entering a moving
-  transport (the goal is where it was), aircraft and airfield entry.
+  transport (the goal is where it was).
 
 All scenarios pass with v28 hashes:
 
@@ -2830,8 +2829,8 @@ From `AIPlayer.cpp`, `AISkirmishPlayer.cpp`, `Team.cpp`, `AI.cpp` and
   which changes the hashes of `m5-fight` and `m5-missiles`.
 - A weapon with `WeaponSpeed = 0` (`TroopCrawlerAssault`) never lands its damage,
   instead of overflowing the frame count.
-- An airfield refuses aircraft orders instead of taking the money and losing the
-  aircraft, until parking places are ported.
+- A factory without an exit refuses orders instead of taking the money and losing
+  the unit.
 
 ### Match checks
 
@@ -2870,9 +2869,7 @@ the other slot.
 
 ### Left for later
 
-- Needs simulation work planned for M8: aircraft (parking places,
-  `JetAIUpdate`), so no general flies planes from an airfield;
-  `TEAM_HUNT_WITH_COMMAND_BUTTON` (capturing, sniping, demo charges and other
+- Needs simulation work planned for M8: `TEAM_HUNT_WITH_COMMAND_BUTTON` (capturing, sniping, demo charges and other
   special abilities); `TEAM_GUARD_IN_TUNNEL_NETWORK`;
   `TEAM_CAPTURE_NEAREST_UNOWNED_FACTION_UNIT`; `PLAYER_TRIGGERED_SPECIAL_POWER`
   and `PLAYER_COMPLETED_SPECIAL_POWER`; GLA rebuild holes; attack-move.
@@ -2882,3 +2879,70 @@ the other slot.
   connected to the audio engine.
 - The conditions and actions that only campaign maps use.
 - A person has not yet played a full match against the computer.
+
+## M8. Mod hardening and release (started)
+
+### Aircraft and airfields
+
+From `ParkingPlaceBehavior.cpp`, `JetAIUpdate.cpp`, `JetSlowDeathBehavior.cpp`,
+`HelicopterSlowDeathBehavior.cpp` and `InstantDeathBehavior.cpp`: `airfield.rs`,
+`jets.rs` and `crash.rs` in `ih-sim`.
+
+- An airfield keeps a place for an aircraft from the moment it is ordered, and
+  refuses an order when it is full. Cancelling the order or losing the aircraft
+  frees the place. The hangar door stays open while its place is taken.
+- An aircraft is built in its hangar, taxis to its place, waits for a runway,
+  takes off (side by side when both runways are free), attacks, returns, lands,
+  taxis back and reloads. Orders given on the ground wait until it is in the air.
+  Helicopters lift off from the helipad and need no place.
+- Attack runs fly over the target. Weapons that reload at base send the aircraft
+  home when empty; one with nothing to do goes home after its idle time. Guarding,
+  the Aurora's supersonic run, sneak-attack offsets and targeter limits are in.
+- A damaged aircraft ordered to its airfield lands and is repaired; helicopters
+  then lift off again. In the game, right-clicking your own airfield gives that order.
+- When the airfield dies, or is sold, its parked aircraft go with it. The ones in
+  the air return, circle, lose health when out of ammunition, and move to another
+  airfield with room.
+- Shot-down jets fall forward and blow up on the ground, helicopters spin down and
+  leave a hull. One killed on its parking place blows up at once.
+- The computer player builds and flies them, and counts an aircraft with a waiting
+  order as busy.
+- Drawn: hangar doors, engine flames and afterburners, the parked height.
+
+Fixed on the way:
+
+- The `DestroyDie` that every object inherits from `DefaultThingTemplate` was not
+  dropped when the object defined its own ending, so infantry and others vanished
+  instead of playing their slow death. It is now dropped for the slow, jet,
+  helicopter and instant deaths. Classes whose own ending is not ported
+  (`KeepObjectDie`, structure collapse and topple, battle bus, neutron missile, and
+  civilian buildings that leave rubble) still use it as a stand-in.
+- An aircraft without `JetAIUpdate` (a Chinook) ordered into an airfield crashed the
+  first version of this work; it now stops over it, as the original's enter state does.
+- `map-render --scenario` draws units built during the scenario.
+
+Checks: `tests/aircraft.rs` (11 tests on a made-up airfield), and four scenarios:
+
+| Scenario | Hash |
+|---|---|
+| `m8-airfield` (Comanche and two Raptors: sortie, repair, guard) | `adcf02e3e715e1db` |
+| `m8-airfield-lost` (MIGs lose their airfield and find another) | `0a62ce35bf07c540` |
+| `m8-aurora` (Aurora and Raptor against a Gattling Cannon) | `ec879cf1ccc6dde2` |
+| `m8-airfield-contra` (Contra X F-16XLs) | `6c56f45fe5fa2e55` |
+
+All 34 scenarios replay with matching hashes. The older scenarios' hashes all
+changed, because the list of modules is part of them. The 36 matches
+against an idle player (every general at each difficulty) are still all won.
+Five Hard games between two computer players, each against the Tank General, end as
+they did before aircraft: the Air Force General loses and four are undecided after
+60,000 frames.
+
+Not yet:
+
+- Chinook landing (`ChinookAIUpdate`), so Chinooks are not repaired at airfields.
+  Every Contra X helicopter seen in its Air Force data uses it, the Comanche included.
+- Aircraft carriers (`FlightDeckBehavior`), aircraft that only deliver
+  (`DeliverPayload`: paradrops and airstrikes), countermeasures, flying around tall
+  buildings, handing parked aircraft over when an airfield is captured.
+- Ejecting pilots (`EjectPilotDie`), rolling and pitching in turns, looping crash
+  animations, smoke that follows a falling aircraft, the lock-on cursor, some sounds.

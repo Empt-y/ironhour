@@ -505,6 +505,24 @@ impl Body<'_> {
         self.drive(goal_speed, actual, l.acceleration, l.braking, dir(*self.angle));
     }
 
+    /// `locoUpdate_moveTowardsAngle`: turn on the spot, or fly that way at the
+    /// minimum speed.
+    pub fn turn_to_angle(&mut self, l: &Locomotor, goal_angle: f32, z: Heights) {
+        self.loco.maintain_pos = None;
+        if l.min_speed > 0.0 {
+            let goal = [
+                self.position[0] + ih_math::cos(goal_angle) * l.min_speed * 2.0,
+                self.position[1] + ih_math::sin(goal_angle) * l.min_speed * 2.0,
+                self.position[2],
+            ];
+            self.move_towards_position(l, goal, 99999.0, l.min_speed, &mut false, &|_| true, false, z);
+        } else {
+            self.move_towards_angle(l, goal_angle);
+            let here = *self.position;
+            self.handle_behavior_z(l, here, z);
+        }
+    }
+
     /// `locoUpdate_moveTowardsAngle` for locomotors without a minimum speed.
     fn move_towards_angle(&mut self, l: &Locomotor, goal_angle: f32) {
         let target = [
@@ -516,12 +534,21 @@ impl Body<'_> {
 
     fn other(&mut self, l: &Locomotor, goal: [f32; 3], on_path: f32, desired: f32) {
         let actual = self.forward_speed_2d();
-        self.rotate_around_pivot(l, [goal[0], goal[1]], l.turn_rate);
         let mut goal_speed = desired;
+        let (dx, dy) = (goal[0] - self.position[0], goal[1] - self.position[1]);
+        let near = goal_speed * l.slide_into_place;
+        let along = if l.ultra_accurate && dx.abs() <= near && dy.abs() <= near {
+            // Close by, slide straight in without turning.
+            self.physics.turning = 0;
+            ih_math::normalized([dx, dy])
+        } else {
+            self.rotate_around_pivot(l, [goal[0], goal[1]], l.turn_rate);
+            dir(*self.angle)
+        };
         if on_path < slow_down_dist(actual, l.min_speed, l.braking) {
             goal_speed = l.min_speed;
         }
-        self.drive(goal_speed, actual, l.acceleration, l.braking, dir(*self.angle));
+        self.drive(goal_speed, actual, l.acceleration, l.braking, along);
     }
 
     /// `fixInvalidPosition`: count the invalid cells around the body and push away
@@ -657,15 +684,15 @@ impl Body<'_> {
                 true
             }
             BehaviorZ::SurfaceRelativeHeight | BehaviorZ::AbsoluteHeight | BehaviorZ::RelativeToHighestLayer => {
-                if pref != 0.0 {
+                if pref != 0.0 || l.precise_z {
                     let surface = match l.behavior_z {
                         BehaviorZ::SurfaceRelativeHeight => z.surface,
                         BehaviorZ::RelativeToHighestLayer => z.ground,
                         _ => 0.0,
                     };
-                    let _ = goal;
+                    let height = if l.precise_z { goal[2] } else { pref + surface };
                     let cur = self.position[2];
-                    let preferred = cur + (pref + surface - cur) * l.preferred_height_damping;
+                    let preferred = cur + (height - cur) * l.preferred_height_damping;
                     let lift = self.lift_to_use(l, cur, preferred);
                     if lift != 0.0 {
                         let mass = self.physics.data.mass;
@@ -677,12 +704,17 @@ impl Body<'_> {
         }
     }
 
-    /// `calcLiftToUseAtPt` (not ULTRA_ACCURATE).
+    /// `calcLiftToUseAtPt`.
     fn lift_to_use(&self, l: &Locomotor, cur_z: f32, preferred: f32) -> f32 {
         let gravity = DEFAULT_GRAVITY;
         let max_net = (l.lift + gravity).max(0.0);
         let vz = self.physics.vel[2];
-        let max_accel = if vz < 0.0 { max_net } else { gravity };
+        let max_accel = match (l.ultra_accurate, vz < 0.0) {
+            (true, true) => 2.0 * max_net,
+            (true, false) => -2.0 * max_net,
+            (false, true) => max_net,
+            (false, false) => gravity,
+        };
         let desired = if max_accel.abs() > 0.001 {
             let dz = preferred - cur_z;
             let brake = vz * vz / max_accel.abs();
@@ -696,7 +728,12 @@ impl Body<'_> {
         } else {
             0.0
         };
-        (desired - gravity).clamp(0.0, l.lift.max(0.0))
+        let lift = l.lift.max(0.0);
+        if l.ultra_accurate {
+            // UP_FACTOR
+            return (desired - gravity).clamp(-lift, 3.0 * lift);
+        }
+        (desired - gravity).clamp(0.0, lift)
     }
 
     /// `PhysicsBehavior::update` for a body on the ground: gravity and friction,

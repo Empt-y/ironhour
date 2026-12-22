@@ -29,8 +29,10 @@ and human review items are recorded in PORTING.md.
 
 M7 runs the game's own skirmish scripts: all twelve generals build bases, train
 and send teams, buy their powers and play matches to a result at every difficulty.
-Aircraft from airfields, unit special abilities and superweapon effects that need
-them are not simulated yet and belong to M8, with the rest of the stock coverage.
+
+M8 has started with aircraft: airfields build jets and helicopters that take off,
+attack, return, land, reload and crash. Paradrops and airstrikes, unit special
+abilities and the superweapons that need them are not simulated yet.
 
 ## You need the game
 

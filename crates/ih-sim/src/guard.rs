@@ -50,6 +50,10 @@ impl Simulation {
         if o.dead {
             return Err(crate::SimError(format!("object {id} is dead")));
         }
+        if self.jet_order(id, crate::jets::JetCommand::Guard(position)) {
+            self.objects.get_mut(&id).unwrap().ai.cmd_from_ai = false;
+            return Ok(());
+        }
         let z = self.grid.height_at(&self.map, crate::terrain::Waypoint::ground(position));
         let frame = self.frame;
         let o = self.objects.get_mut(&id).unwrap();
@@ -281,6 +285,7 @@ impl Simulation {
         o.ai.attack = None;
         o.target = None;
         o.path.clear();
+        self.jet_goal_none(id);
     }
 
     /// `AIGuardState::update`. Returns the sleep.

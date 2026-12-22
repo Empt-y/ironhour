@@ -417,7 +417,12 @@ impl Simulation {
                 || o.dead
                 || o.status & sold != 0
                 || self.under_construction(id)
-                || !matches!(self.can_make_unit(id, unit), CanMake::Ok | CanMake::NoMoney | CanMake::QueueFull)
+                || match self.can_make_unit(id, unit) {
+                    CanMake::Ok | CanMake::NoMoney | CanMake::QueueFull => false,
+                    // Nor are an airfield's places.
+                    CanMake::ParkingPlacesFull => o.parking.is_none(),
+                    _ => true,
+                }
             {
                 continue;
             }
@@ -684,7 +689,7 @@ impl Simulation {
     /// Whether a unit with an AI has nothing to do; `None` without one.
     fn script_idle(&self, id: u32) -> Option<bool> {
         let o = self.objects.get(&id).filter(|o| !o.dead)?;
-        o.modules.iter().any(|m| m.kind == crate::simulation::ModuleKind::Steering).then(|| !o.ai.active())
+        o.modules.iter().any(|m| m.kind == crate::simulation::ModuleKind::Steering).then(|| !o.has_orders())
     }
 
     /// `checkReadyTeams`: start complete teams once they have gathered, or a
@@ -964,7 +969,7 @@ impl Simulation {
             if self.objects[&unit].contained_by.is_some() || !self.able_to_attack(unit) {
                 continue;
             }
-            if self.objects[&unit].ai.active() {
+            if self.objects[&unit].has_orders() {
                 any = true;
                 continue;
             }

@@ -94,6 +94,8 @@ pub struct WeaponTemplate {
     pub shots_per_barrel: i32,
     /// `AutoReloadsClip = YES` (`AUTO_RELOAD`).
     pub auto_reload: bool,
+    /// `AutoReloadsClip = RETURN_TO_BASE` (`RETURN_TO_BASE_TO_RELOAD`).
+    pub return_to_base: bool,
     pub pre_attack_delay: u32,
     /// `PreAttackType` (`PER_SHOT`, `PER_ATTACK`, `PER_CLIP`).
     pub pre_attack_type: u8,
@@ -141,6 +143,7 @@ impl WeaponTemplate {
             max_delay: 0,
             shots_per_barrel: 1,
             auto_reload: true,
+            return_to_base: false,
             pre_attack_delay: 0,
             pre_attack_type: 0,
             extra_bonus: Default::default(),
@@ -239,7 +242,11 @@ impl WeaponTemplate {
                 self.max_delay = duration(max);
             }
             "ShotsPerBarrel" => self.shots_per_barrel = real(0) as i32,
-            "AutoReloadsClip" => self.auto_reload = index_of("TheWeaponReloadNames", &first()) == Some(0),
+            "AutoReloadsClip" => {
+                let kind = index_of("TheWeaponReloadNames", &first());
+                self.auto_reload = kind == Some(0);
+                self.return_to_base = kind == Some(2);
+            }
             "PreAttackDelay" => self.pre_attack_delay = duration(real(0)),
             "WeaponBonus" => self.extra_bonus.add_line(v),
             "FireOCL" => self.fire_ocl = std::array::from_fn(|_| v.first().cloned()),
@@ -540,6 +547,9 @@ impl Simulation {
     /// `isAirborneTarget`: set by an airborne locomotor while it flies.
     pub fn airborne_target(&self, id: u32) -> bool {
         let o = &self.objects[&id];
+        if let Some(j) = &o.jet {
+            return j.airborne;
+        }
         let t = &self.templates.objects[&o.template];
         t.locomotor().and_then(|n| self.templates.locomotors.get(n)).is_some_and(|l| l.air() && !l.ground())
             && self.significantly_above_terrain(id)
@@ -827,6 +837,14 @@ impl Simulation {
         detonation: bool,
     ) {
         let source = self.objects[&id].position;
+        // An attacking bomber's sneaky offset: the shot goes at a point instead.
+        let (victim, pos) = match victim.and_then(|v| self.sneaky_offset(v).map(|d| (v, d))) {
+            Some((v, d)) => {
+                let p = self.objects[&v].position;
+                (None, [p[0] + d[0], p[1] + d[1], p[2]])
+            }
+            None => (victim, pos),
+        };
         let victim_pos = victim.map_or(pos, |v| self.objects[&v].position);
         let d2 = self.attack_distance_sqr(id, None, victim, victim_pos);
         let range = wt.attack_range_with(self.weapon_bonus(id, wt)[crate::veterancy::RANGE]);

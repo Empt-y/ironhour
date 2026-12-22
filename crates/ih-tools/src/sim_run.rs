@@ -89,6 +89,19 @@ pub fn run(vfs: &Vfs, language: &str, path: &Path, trace: Option<&Path>, watch: 
                 o.blocked_frames,
                 o.blocked_by
             );
+            if let Some(j) = &o.jet {
+                let ammo: Vec<i32> = o.weapon_set.weapons.iter().flatten().map(|w| w.ammo).collect();
+                println!(
+                    "      jet {:?} {} air {} goal {:?} home {} pending {:?} ammo {ammo:?} speed {:.2}",
+                    j.state,
+                    j.set,
+                    j.airborne,
+                    j.goal,
+                    j.producer,
+                    j.pending.then_some(&j.command),
+                    o.physics.vel[0].hypot(o.physics.vel[1])
+                );
+            }
         }
         if frame < scenario.frames {
             let previous: BTreeMap<_, _> = a.objects.values().map(|o| (o.id, o.layer)).collect();

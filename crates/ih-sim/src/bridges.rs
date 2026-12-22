@@ -387,17 +387,25 @@ pub fn logical_bones(
     templates: &crate::templates::Templates,
     vfs: &Vfs,
     language: &str,
-) -> BTreeMap<String, ConditionBones> {
+) -> (BTreeMap<String, ConditionBones>, BTreeMap<String, BTreeMap<String, f32>>) {
     let mut files = Files { vfs, language, files: BTreeMap::new() };
     let mut out = BTreeMap::new();
+    let mut facing = BTreeMap::new();
     for (name, t) in &templates.objects {
-        if !t
-            .modules
-            .iter()
-            .any(|m| matches!(m.class.as_str(), "TransportContain" | "GarrisonContain" | "TunnelContain"))
-        {
+        if !t.modules.iter().any(|m| {
+            matches!(
+                m.class.as_str(),
+                "TransportContain"
+                    | "GarrisonContain"
+                    | "TunnelContain"
+                    | "ParkingPlaceBehavior"
+                    | "HelicopterSlowDeathBehavior"
+            )
+        }) {
             continue;
         }
+        let airfield = t.modules.iter().any(|m| m.class == "ParkingPlaceBehavior");
+        let mut angles = BTreeMap::new();
         let scale = t.number("Scale", 1.0);
         let mut all: ConditionBones = Default::default();
         for (c, condition) in [None, Some("DAMAGED"), Some("REALLYDAMAGED")].into_iter().enumerate() {
@@ -410,15 +418,24 @@ pub fn logical_bones(
                 let Some(h) = model.and_then(|m| files.hierarchy(&m)) else { continue };
                 for (i, p) in h.pivots.iter().enumerate().skip(1) {
                     if let Ok(v) = posed_point(&h, i, [0.0; 3]) {
-                        bones.entry(p.name.to_ascii_lowercase()).or_insert([v[0] * scale, v[1] * scale, v[2] * scale]);
+                        let name = p.name.to_ascii_lowercase();
+                        if airfield && c == 0 && !bones.contains_key(&name) {
+                            // The facing: where the bone's x axis points.
+                            let x = posed_point(&h, i, [1.0, 0.0, 0.0]).unwrap_or(v);
+                            angles.insert(name.clone(), ih_math::atan2(x[1] - v[1], x[0] - v[0]));
+                        }
+                        bones.entry(name).or_insert([v[0] * scale, v[1] * scale, v[2] * scale]);
                     }
                 }
             }
             all[c] = if bones.is_empty() && c > 0 { all[c - 1].clone() } else { bones };
         }
         out.insert(name.clone(), all);
+        if airfield {
+            facing.insert(name.clone(), angles);
+        }
     }
-    out
+    (out, facing)
 }
 /// The `Model` of the condition state for exactly this one condition.
 fn condition_model(b: &ih_ini::Block, condition: &str) -> Option<String> {

@@ -1,0 +1,68 @@
+# An Aurora (149) and a Raptor (150) attack a Chinese base with a
+# Gattling Cannon (5) from an American airfield (1). The Aurora attacks at
+# supersonic speed and crawls home; shots at it fall behind it.
+map = "Tournament Desert"
+seed = 7
+frames = 4500
+# The Gattling Cannon loses its target when a jet flies out of range.
+require_no_failed_orders = false
+
+[[spawn]]
+template = "AmericaAirfield"
+position = [900.0, 900.0]
+owner = 1
+
+[[spawn]]
+template = "ChinaBarracks"
+position = [2300.0, 1000.0]
+owner = 2
+
+[[spawn]]
+template = "AmericaPowerPlant"
+position = [900.0, 1300.0]
+owner = 1
+
+[[spawn]]
+template = "AmericaStrategyCenter"
+position = [500.0, 900.0]
+owner = 1
+
+[[spawn]]
+template = "ChinaGattlingCannon"
+position = [2150.0, 1000.0]
+owner = 2
+
+[[spawn]]
+template = "ChinaPowerPlant"
+position = [2300.0, 1300.0]
+owner = 2
+
+[[commands]]
+frame = 0
+kind = "deposit"
+player = 1
+amount = 20000
+
+[[commands]]
+frame = 5
+kind = "produce"
+factory = 1
+template = "AmericaJetAurora"
+
+[[commands]]
+frame = 5
+kind = "produce"
+factory = 1
+template = "AmericaJetRaptor"
+
+[[commands]]
+frame = 1500
+kind = "attack"
+object = 149
+target = 2
+
+[[commands]]
+frame = 1900
+kind = "attack"
+object = 150
+target = 5

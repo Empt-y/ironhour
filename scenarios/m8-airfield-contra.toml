@@ -1,0 +1,83 @@
+# Contra X: an Air Force airfield (1) builds a Comanche (760) and two F-16XLs
+# (761, 762; the map's own objects come first; the mod's Raptor cannot attack
+# the ground). The F-16XLs are sent at a Chinese power plant (2) while parked:
+# they taxi out, take off, fire, return, land, taxi back and reload; one then
+# guards. The mod's Comanche is a `ChinookAIUpdate`: it only stops over the airfield.
+map = "Tournament Desert"
+seed = 7
+frames = 4500
+
+[[spawn]]
+template = "AirF_AmericaAirfield"
+position = [900.0, 900.0]
+owner = 1
+
+[[spawn]]
+template = "Tank_ChinaPowerPlant"
+position = [2300.0, 1000.0]
+owner = 2
+
+[[spawn]]
+template = "AirF_AmericaPowerPlant"
+position = [900.0, 1300.0]
+owner = 1
+
+[[commands]]
+frame = 0
+kind = "deposit"
+player = 1
+amount = 20000
+
+[[commands]]
+frame = 5
+kind = "produce"
+factory = 1
+template = "AirF_AmericaVehicleComanche"
+
+[[commands]]
+frame = 5
+kind = "produce"
+factory = 1
+template = "AirF_AmericaJetF16XL"
+
+[[commands]]
+frame = 5
+kind = "produce"
+factory = 1
+template = "AirF_AmericaJetF16XL"
+
+[[commands]]
+frame = 900
+kind = "move"
+object = 760
+target = [1500.0, 1200.0]
+
+[[commands]]
+frame = 1300
+kind = "damage"
+object = 760
+amount = 100.0
+
+[[commands]]
+frame = 1400
+kind = "enter"
+object = 760
+target = 1
+
+[[commands]]
+frame = 2050
+kind = "attack"
+object = 761
+target = 2
+
+[[commands]]
+frame = 2060
+kind = "attack"
+object = 762
+target = 2
+
+[[commands]]
+frame = 3300
+kind = "guard"
+object = 761
+position = [1700.0, 1000.0]
