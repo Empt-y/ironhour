@@ -41,6 +41,8 @@ pub struct Physics {
     /// `m_extraFriction` from the locomotor (`Extra2DFriction`).
     pub extra_friction: f32,
     pub stick_to_ground: bool,
+    /// `ALLOW_TO_FALL`: not stuck to the ground until it is reached.
+    pub allow_to_fall: bool,
     /// `Apply2DFrictionWhenAirborne`.
     pub airborne_friction: bool,
     /// A force arrived from outside the physics update since the last check
@@ -790,7 +792,8 @@ impl Body<'_> {
             let dz = ground - self.position[2];
             self.physics.vel[2] = (self.physics.vel[2] + dz).min(0.0);
             self.position[2] = ground;
-        } else if self.physics.stick_to_ground {
+            self.physics.allow_to_fall = false;
+        } else if self.physics.stick_to_ground && !self.physics.allow_to_fall {
             self.position[2] = ground;
         }
     }

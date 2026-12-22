@@ -1659,13 +1659,16 @@ impl ApplicationHandler for App {
                                 .map(|&object| ih_sim::Command::AttackPosition { object, target })
                                 .collect()
                         } else if let Some(field) = under
-                            && s.selected.iter().any(|&o| sim.can_land_at(o, field))
+                            && s.selected
+                                .iter()
+                                .any(|&o| sim.can_land_at(o, field) || sim.can_get_repaired_at(o, field))
                         {
-                            // One's own airfield: aircraft land there, the rest move.
+                            // An airfield: aircraft land there (helicopters to be repaired),
+                            // the rest move.
                             s.selected
                                 .iter()
                                 .map(|&object| {
-                                    if sim.can_land_at(object, field) {
+                                    if sim.can_land_at(object, field) || sim.can_get_repaired_at(object, field) {
                                         ih_sim::Command::Enter { object, target: field }
                                     } else {
                                         ih_sim::Command::Move { object, target }

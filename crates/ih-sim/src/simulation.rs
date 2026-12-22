@@ -164,6 +164,15 @@ pub enum Command {
     Evacuate {
         object: u32,
     },
+    /// `aiCombatDrop` (`MSG_COMBATDROP_AT_LOCATION`, `MSG_COMBATDROP_AT_OBJECT`):
+    /// passengers rappel from a helicopter, into the target building if given.
+    CombatDrop {
+        object: u32,
+        #[serde(default)]
+        target: Option<u32>,
+        #[serde(default)]
+        position: [f32; 2],
+    },
     /// `ProductionUpdate::queueUpgrade` (`MSG_QUEUE_UPGRADE`).
     Research {
         factory: u32,
@@ -346,6 +355,8 @@ pub struct Object {
     pub parking: Option<crate::airfield::Parking>,
     /// `JetAIUpdate` state (`jets`).
     pub jet: Option<Box<crate::jets::Jet>>,
+    /// `ChinookAIUpdate` state (`chinook`).
+    pub chinook: Option<Box<crate::chinook::Chinook>>,
     /// A dying aircraft's fall (`crash`).
     pub crash: Option<crate::crash::Crash>,
 }
@@ -359,7 +370,7 @@ impl Object {
     }
     /// An aircraft's order waiting for it to take off (`JetAIUpdate::isIdle`).
     pub fn has_pending_order(&self) -> bool {
-        self.jet.as_ref().is_some_and(|j| j.pending)
+        self.jet.as_ref().is_some_and(|j| j.pending) || self.chinook.as_ref().is_some_and(|c| c.pending)
     }
 }
 #[derive(Debug, thiserror::Error)]
@@ -774,6 +785,7 @@ impl Simulation {
             .find_map(|m| crate::airfield::ParkingData::from_module(&m.class, &m.block))
             .map(crate::airfield::Parking::new);
         let jet = crate::jets::JetData::of(t).map(|d| Box::new(crate::jets::Jet::new(d)));
+        let chinook = crate::chinook::ChinookData::of(t).map(|d| Box::new(crate::chinook::Chinook::new(d)));
         let upgrade_modules: Vec<crate::upgrades::UpgradeModuleDef> = t
             .modules
             .iter()
@@ -849,6 +861,7 @@ impl Simulation {
                 crate_collide,
                 parking,
                 jet,
+                chinook,
                 crash: None,
             },
         );
@@ -884,6 +897,7 @@ impl Simulation {
             Command::FollowPath { points, .. } => points.iter().flatten().all(|f| f.is_finite()),
             Command::Spawn { position, .. }
             | Command::SetRallyPoint { position, .. }
+            | Command::CombatDrop { position, .. }
             | Command::Construct { position, .. } => position.iter().all(|f| f.is_finite()),
             _ => true,
         };
@@ -907,6 +921,7 @@ impl Simulation {
             | Command::Guard { object, .. }
             | Command::Dock { object, .. }
             | Command::Enter { object, .. }
+            | Command::CombatDrop { object, .. }
             | Command::Exit { object } => vec![*object],
             Command::GroupMove { objects, .. } => objects.clone(),
             _ => vec![],
@@ -947,6 +962,7 @@ impl Simulation {
             Command::SetVeterancy { object, level } => self.set_veterancy(object, level)?,
             Command::Exit { object } => self.begin_exit(object, false)?,
             Command::Evacuate { object } => self.evacuate(object, false)?,
+            Command::CombatDrop { object, target, position } => self.begin_combat_drop(object, target, position)?,
             Command::Sell { object } => self.sell(object)?,
             Command::CancelResearch { factory, upgrade } => self.cancel_upgrade(factory, &upgrade)?,
             Command::PurchaseScience { player, science } => self.purchase_science(player, &science)?,
@@ -1055,7 +1071,10 @@ impl Simulation {
     fn validate_mobile(&self, id: u32, face: bool) -> Result<(), SimError> {
         let o = self.objects.get(&id).ok_or_else(|| SimError(format!("object {id} is missing")))?;
         let t = &self.templates.objects[&o.template];
-        if t.has_kind("IMMOBILE") || o.disabled.any() || o.dead {
+        // A helicopter holds still for a combat drop, and keeps the order.
+        let dropping = o.chinook.as_ref().is_some_and(|c| c.status == crate::chinook::FlightStatus::CombatDrop)
+            && o.disabled.names() == [DisabledReason::Held];
+        if t.has_kind("IMMOBILE") || (o.disabled.any() && !dropping) || o.dead {
             return Err(SimError(format!("object {id} is immobile or disabled")));
         }
         let l = t.locomotor().and_then(|n| self.templates.locomotors.get(n));
@@ -1089,6 +1108,9 @@ impl Simulation {
             return 1;
         }
         let frame = self.frame;
+        if self.chinook_landed(id) {
+            return FOREVER; // resting on its ground locomotor
+        }
         let o = self.objects.get_mut(&id).unwrap();
         let t = &self.templates.objects[&o.template];
         let Some(l) = t.locomotor().and_then(|n| self.templates.locomotors.get(n)) else { return FOREVER };
@@ -1154,6 +1176,7 @@ impl Simulation {
                 .ignore_obstacle
                 .filter(|other| self.objects.contains_key(other))
                 .map_or(0, |other| self.obstacle_key(other)),
+            ignore_unit: o.ai.ignore_obstacle.unwrap_or(0),
         }
     }
     /// The pathfinder for an object, over its terrain view.
@@ -1283,7 +1306,12 @@ impl Simulation {
         }
         Waypoint { position: goal, layer }
     }
-    fn begin_face(&mut self, id: u32, target: Option<[f32; 2]>, object: Option<u32>) -> Result<(), SimError> {
+    pub(crate) fn begin_face(
+        &mut self,
+        id: u32,
+        target: Option<[f32; 2]>,
+        object: Option<u32>,
+    ) -> Result<(), SimError> {
         self.validate_mobile(id, true)?;
         if let Some(j) = self.jet(id) {
             // An order to face is not kept for a parked aircraft.
@@ -1291,6 +1319,11 @@ impl Simulation {
                 return Err(SimError(format!("aircraft {id} is not flying")));
             }
             self.jet_order_ended(id);
+        }
+        if self.chinook(id).is_some()
+            && self.chinook_order(id, crate::jets::JetCommand::Face { position: target, object })
+        {
+            return Ok(());
         }
         let o = self.objects.get_mut(&id).unwrap();
         o.ai.begin(if object.is_some() { AiState::FaceObject } else { AiState::FacePosition }, self.frame);
@@ -1524,7 +1557,7 @@ impl Simulation {
     }
     /// `setWakeFrame(UPDATE_SLEEP_NONE)` after a force from another module: the
     /// physics module runs next frame, or this frame if it is already due.
-    fn wake_physics(&mut self, id: u32) {
+    pub(crate) fn wake_physics(&mut self, id: u32) {
         let Some(o) = self.objects.get_mut(&id) else { return };
         // The braking slide is applied with the physics step here, so it wakes it too.
         if !o.physics.woken && o.slide == [0.0; 2] {
@@ -1547,6 +1580,14 @@ impl Simulation {
         if self.objects[&id].jet.is_some() {
             self.jet_update(id);
             return 1;
+        }
+        // The helicopter's own update; held during a combat drop (`DISABLED_HELD` is
+        // the one its AI still runs under).
+        if self.objects[&id].chinook.is_some()
+            && !self.objects[&id].ai.dead
+            && matches!(self.objects[&id].disabled.names()[..], [] | [DisabledReason::Held])
+        {
+            self.chinook_prepare(id);
         }
         // Workers: the AI first, then the worker machine and one of its brains.
         if self.objects[&id].dozer.as_ref().is_some_and(|d| d.worker.is_some()) {
@@ -1582,6 +1623,10 @@ impl Simulation {
         if o.ai.state == AiState::Exit && o.disabled.names() == [DisabledReason::Held] {
             return self.update_exit(id);
         }
+        if o.ai.state == AiState::Jet && o.chinook.is_some() && o.disabled.names() == [DisabledReason::Held] {
+            self.chinook_state_update(id);
+            return 1;
+        }
         let passenger = o.contained_by.is_some() && o.disabled.names() == [DisabledReason::Held];
         if o.disabled.any() && !passenger {
             return if o.ai.active() { 1 } else { FOREVER };
@@ -1610,9 +1655,14 @@ impl Simulation {
             AiState::Exit => return self.update_exit(id),
             AiState::Dead => return self.update_dead(id),
             AiState::Jet => {
-                self.jet_state_update(id);
+                if self.objects[&id].chinook.is_some() {
+                    self.chinook_state_update(id);
+                } else {
+                    self.jet_state_update(id);
+                }
                 return 1;
             }
+            AiState::Rappel => return self.update_rappel(id),
             AiState::AttackObject | AiState::AttackPosition => return self.update_attack(id),
             AiState::MoveTo | AiState::FollowPath => {
                 self.repath_traffic(id);
@@ -1705,11 +1755,15 @@ impl Simulation {
             return;
         }
         let mover = self.mover(id);
+        // A combat drop's approach is flown higher and to the point.
+        let own = self.chinook_locomotor(id);
         // Out of the map while it steers, so the pathfinder can read the others.
         let mut owned = self.objects.remove(&id).unwrap();
         let o = &mut owned;
         let t = &self.templates.objects[&o.template];
-        let Some(l) = t.locomotor().and_then(|n| self.templates.locomotors.get(n)) else { return };
+        let Some(l) = own.as_ref().or_else(|| t.locomotor().and_then(|n| self.templates.locomotors.get(n))) else {
+            return;
+        };
         let radii = (t.number("GeometryMajorRadius", 5.0) * t.number("Scale", 1.0), t.collision_radius(), t.radius());
         let tr = &mut o.traffic;
         if l.surface_movement() && o.target.is_some() && ih_math::length(o.velocity) < 0.02 {
@@ -1799,7 +1853,7 @@ impl Simulation {
         self.collision_radius_bound =
             self.objects.values().filter(|o| !o.body.immobile).map(|o| o.body.radius).fold(0.0, f32::max);
     }
-    fn collider(&self, id: u32) -> Collider {
+    pub(crate) fn collider(&self, id: u32) -> Collider {
         let o = &self.objects[&id];
         Collider::object(o)
     }
@@ -1826,7 +1880,8 @@ impl Simulation {
             o.physics.vel = [0.0, 0.0, o.physics.vel[2]];
             return;
         }
-        let resting = o.physics.vel == [0.0; 3] && o.physics.accel == [0.0; 3] && o.slide == [0.0; 2];
+        let resting =
+            o.physics.vel == [0.0; 3] && o.physics.accel == [0.0; 3] && o.slide == [0.0; 2] && !o.physics.allow_to_fall;
         if o.target.is_none() && resting {
             return;
         }
@@ -3113,6 +3168,19 @@ impl Simulation {
             if let Some(j) = &o.jet {
                 j.hash(&mut h);
             }
+            if let Some(c) = &o.chinook {
+                c.hash(&mut h);
+            }
+            if let Some(p) = o.ai.enter_goal {
+                h.float(p[0]);
+                h.float(p[1]);
+            }
+            if let Some(r) = &o.ai.rappel {
+                h.u32(r.target.unwrap_or(0));
+                h.float(r.rate);
+                h.float(r.dest_z);
+                h.u32(u32::from(r.building) | u32::from(o.physics.allow_to_fall) << 1);
+            }
             if let Some(c) = &o.crash {
                 c.hash(&mut h);
             }
@@ -3348,6 +3416,13 @@ fn hash_command(c: &Command, h: &mut StateHash) {
         Command::Evacuate { object } => {
             h.u32(28);
             h.u32(*object);
+        }
+        Command::CombatDrop { object, target, position } => {
+            h.u32(32);
+            h.u32(*object);
+            h.u32(target.unwrap_or(0));
+            h.float(position[0]);
+            h.float(position[1]);
         }
         Command::Research { factory, upgrade } => {
             h.u32(20);

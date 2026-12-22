@@ -101,6 +101,7 @@ impl Simulation {
         if self.jet_order(id, crate::jets::JetCommand::Attack { victim, position }) {
             return Ok(());
         }
+        self.passengers_attack_too(id, victim, position);
         let frame = self.frame;
         let o = self.objects.get_mut(&id).unwrap();
         o.ai.begin(if victim.is_some() { AiState::AttackObject } else { AiState::AttackPosition }, frame);

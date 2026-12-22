@@ -187,6 +187,9 @@ impl SimDrawables {
             };
             f.insert(format!("DOOR_{}_{state}", i + 1));
         }
+        if o.ai.state == ih_sim::ai::AiState::Rappel {
+            f.insert("RAPPELLING".into());
+        }
         if let Some(j) = &o.jet {
             if j.allow_air && o.physics.vel != [0.0; 3] {
                 f.insert("JETEXHAUST".into());

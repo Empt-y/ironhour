@@ -1,0 +1,160 @@
+# A Chinook (2) and an American airfield (1). Four Rangers (3 to 6) board, for
+# which it lands near them; let out again further on, it lands there first.
+# They board once more and rappel onto the industrial building near the centre
+# (map object 140), held by two Red Guards (7, 8). Damaged, the Chinook lands
+# beside the airfield, is repaired and lifts off. A second one (9) with a
+# Ranger (10) aboard is told to move while it is still landing.
+map = "Tournament Desert"
+seed = 7
+frames = 4200
+
+[[spawn]]
+template = "AmericaAirfield"
+position = [900.0, 900.0]
+owner = 1
+
+[[spawn]]
+template = "AmericaVehicleChinook"
+position = [1000.0, 1300.0]
+owner = 1
+
+[[spawn]]
+template = "AmericaInfantryRanger"
+position = [1080.0, 1300.0]
+owner = 1
+
+[[spawn]]
+template = "AmericaInfantryRanger"
+position = [1080.0, 1320.0]
+owner = 1
+
+[[spawn]]
+template = "AmericaInfantryRanger"
+position = [1080.0, 1340.0]
+owner = 1
+
+[[spawn]]
+template = "AmericaInfantryRanger"
+position = [1080.0, 1360.0]
+owner = 1
+
+[[spawn]]
+template = "ChinaInfantryRedguard"
+position = [1230.0, 1229.0]
+owner = 2
+
+[[spawn]]
+template = "ChinaInfantryRedguard"
+position = [1230.0, 1260.0]
+owner = 2
+
+[[spawn]]
+template = "AmericaVehicleChinook"
+position = [700.0, 1300.0]
+owner = 1
+
+[[spawn]]
+template = "AmericaInfantryRanger"
+position = [730.0, 1300.0]
+owner = 1
+
+[[commands]]
+frame = 1
+kind = "enter"
+object = 7
+target = 140
+
+[[commands]]
+frame = 1
+kind = "enter"
+object = 8
+target = 140
+
+[[commands]]
+frame = 150
+kind = "enter"
+object = 3
+target = 2
+
+[[commands]]
+frame = 150
+kind = "enter"
+object = 4
+target = 2
+
+[[commands]]
+frame = 150
+kind = "enter"
+object = 5
+target = 2
+
+[[commands]]
+frame = 150
+kind = "enter"
+object = 6
+target = 2
+
+[[commands]]
+frame = 150
+kind = "enter"
+object = 10
+target = 9
+
+[[commands]]
+frame = 200
+kind = "move"
+object = 9
+target = [700.0, 1000.0]
+
+[[commands]]
+frame = 900
+kind = "move"
+object = 2
+target = [900.0, 1200.0]
+
+[[commands]]
+frame = 1200
+kind = "evacuate"
+object = 2
+
+[[commands]]
+frame = 1700
+kind = "enter"
+object = 3
+target = 2
+
+[[commands]]
+frame = 1700
+kind = "enter"
+object = 4
+target = 2
+
+[[commands]]
+frame = 1700
+kind = "enter"
+object = 5
+target = 2
+
+[[commands]]
+frame = 1700
+kind = "enter"
+object = 6
+target = 2
+
+[[commands]]
+frame = 2300
+kind = "combat_drop"
+object = 2
+target = 140
+
+[[commands]]
+frame = 3100
+kind = "damage"
+object = 2
+amount = 150.0
+
+[[commands]]
+frame = 3150
+kind = "enter"
+object = 2
+target = 1

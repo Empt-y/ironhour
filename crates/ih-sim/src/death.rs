@@ -382,6 +382,9 @@ impl Simulation {
         if self.objects[&id].jet.is_some() {
             self.jet_leave_state(id);
         }
+        if self.objects[&id].chinook.is_some() {
+            self.chinook_leave_state(id);
+        }
         let o = self.objects.get_mut(&id).unwrap();
         if o.ai.state != crate::ai::AiState::Dead {
             o.ai.begin(crate::ai::AiState::Dead, frame);

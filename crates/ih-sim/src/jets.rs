@@ -146,6 +146,75 @@ pub enum JetCommand {
     Guard([f32; 2]),
     /// `AICMD_ENTER` and `AICMD_GET_REPAIRED`: land at an airfield.
     Land(u32),
+    // The rest only helicopters keep (`chinook`).
+    Evacuate,
+    Enter {
+        target: u32,
+        from_ai: bool,
+    },
+    Dock {
+        dock: u32,
+        from_ai: bool,
+    },
+    Face {
+        position: Option<[f32; 2]>,
+        object: Option<u32>,
+    },
+    CombatDrop {
+        target: Option<u32>,
+        position: [f32; 2],
+    },
+}
+impl JetCommand {
+    pub(crate) fn hash(&self, h: &mut crate::state_hash::StateHash) {
+        let command = match self {
+            JetCommand::Idle => 0,
+            JetCommand::Move { .. } => 1,
+            JetCommand::Attack { .. } => 2,
+            JetCommand::Guard(_) => 3,
+            JetCommand::Land(_) => 4,
+            JetCommand::Evacuate => 5,
+            JetCommand::Enter { .. } => 6,
+            JetCommand::Dock { .. } => 7,
+            JetCommand::Face { .. } => 8,
+            JetCommand::CombatDrop { .. } => 9,
+        };
+        h.u32(command);
+        match self {
+            JetCommand::Idle | JetCommand::Evacuate => {}
+            JetCommand::Move { target, remaining, .. } => {
+                for v in std::iter::once(target).chain(remaining).flatten() {
+                    h.float(*v);
+                }
+            }
+            JetCommand::Attack { victim, position } => {
+                h.u32(victim.unwrap_or(0));
+                for v in position {
+                    h.float(*v);
+                }
+            }
+            JetCommand::Guard(p) => {
+                h.float(p[0]);
+                h.float(p[1]);
+            }
+            JetCommand::Land(id) => h.u32(*id),
+            JetCommand::Enter { target: id, from_ai } | JetCommand::Dock { dock: id, from_ai } => {
+                h.u32(*id);
+                h.u32(u32::from(*from_ai));
+            }
+            JetCommand::Face { position, object: target } => {
+                h.u32(target.unwrap_or(0));
+                for v in position.unwrap_or_default() {
+                    h.float(v);
+                }
+            }
+            JetCommand::CombatDrop { target, position } => {
+                h.u32(target.unwrap_or(0));
+                h.float(position[0]);
+                h.float(position[1]);
+            }
+        }
+    }
 }
 
 /// `JetAIUpdate` state.
@@ -295,33 +364,7 @@ impl Jet {
                 h.float(*v);
             }
         }
-        let command = match &self.command {
-            JetCommand::Idle => 0,
-            JetCommand::Move { .. } => 1,
-            JetCommand::Attack { .. } => 2,
-            JetCommand::Guard(_) => 3,
-            JetCommand::Land(_) => 4,
-        };
-        h.u32(command);
-        match &self.command {
-            JetCommand::Idle => {}
-            JetCommand::Move { target, remaining, .. } => {
-                for v in std::iter::once(target).chain(remaining).flatten() {
-                    h.float(*v);
-                }
-            }
-            JetCommand::Attack { victim, position } => {
-                h.u32(victim.unwrap_or(0));
-                for v in position {
-                    h.float(*v);
-                }
-            }
-            JetCommand::Guard(p) => {
-                h.float(p[0]);
-                h.float(p[1]);
-            }
-            JetCommand::Land(id) => h.u32(*id),
-        }
+        self.command.hash(h);
         for id in &self.targeted_by {
             h.u32(*id);
         }
@@ -427,7 +470,12 @@ impl Simulation {
     /// `chooseLocomotorSet`, everything else keeps its normal one.
     pub fn active_locomotor(&self, o: &crate::simulation::Object) -> Option<&Locomotor> {
         let t = &self.templates.objects[&o.template];
-        let set = o.jet.as_ref().and_then(|j| t.locomotor_sets.get(&j.set)).map(String::as_str);
+        let set = match (&o.jet, &o.chinook) {
+            (Some(j), _) => t.locomotor_sets.get(&j.set),
+            (_, Some(c)) if c.taxi => t.locomotor_sets.get(TAXIING),
+            _ => None,
+        };
+        let set = set.map(String::as_str);
         set.or_else(|| t.locomotor()).and_then(|n| self.templates.locomotors.get(n))
     }
 
@@ -566,6 +614,11 @@ impl Simulation {
     /// `AIUpdateInterface::doLocomotor`.
     fn jet_locomotor(&mut self, id: u32) {
         let Some(l) = self.flight_locomotor(id) else { return };
+        let goal = self.jet(id).filter(|_| !self.objects[&id].dead).map_or(LocoGoal::None, |j| j.goal);
+        self.run_locomotor(id, &l, goal);
+    }
+    /// One frame of a locomotor towards a goal.
+    pub(crate) fn run_locomotor(&mut self, id: u32, l: &Locomotor, goal: LocoGoal) {
         let o = &self.objects[&id];
         let z = self.heights_at(id);
         let radii = {
@@ -579,10 +632,6 @@ impl Simulation {
         o.physics.stick_to_ground = l.stick_to_ground;
         o.physics.airborne_friction = l.apply_2d_friction_when_airborne;
         let pos = o.position;
-        let mut goal = LocoGoal::None;
-        if let Some(j) = o.jet.as_mut().filter(|_| !o.dead) {
-            goal = j.goal;
-        }
         let mut body = Body {
             position: &mut o.position,
             angle: &mut o.angle,
@@ -595,17 +644,17 @@ impl Simulation {
         let anywhere = |_: [f32; 2]| true;
         let slide = match goal {
             LocoGoal::None => {
-                body.maintain_current_position(&l, z);
+                body.maintain_current_position(l, z);
                 [0.0; 2]
             }
-            LocoGoal::Point(p) => body.move_towards_position(&l, p, 0.0, l.speed, &mut false, &anywhere, false, z),
+            LocoGoal::Point(p) => body.move_towards_position(l, p, 0.0, l.speed, &mut false, &anywhere, false, z),
             LocoGoal::Path => {
                 let j = o.jet.as_mut().unwrap();
                 let (left, to) = flight_dist(&mut j.path, pos);
-                body.move_towards_position(&l, to, left + j.extra, l.speed, &mut false, &anywhere, false, z)
+                body.move_towards_position(l, to, left + j.extra, l.speed, &mut false, &anywhere, false, z)
             }
             LocoGoal::Angle(a) => {
-                body.turn_to_angle(&l, a, z);
+                body.turn_to_angle(l, a, z);
                 [0.0; 2]
             }
         };
@@ -767,7 +816,7 @@ impl Simulation {
     }
 
     /// Carries out a kept order.
-    fn jet_run(&mut self, id: u32, command: JetCommand) {
+    pub(crate) fn jet_run(&mut self, id: u32, command: JetCommand) {
         let r = match command {
             JetCommand::Idle => {
                 self.jet_order(id, JetCommand::Idle);
@@ -786,6 +835,12 @@ impl Simulation {
                 self.jet_order(id, JetCommand::Land(field));
                 Ok(())
             }
+            // Never given to a jet.
+            JetCommand::Evacuate
+            | JetCommand::Enter { .. }
+            | JetCommand::Dock { .. }
+            | JetCommand::Face { .. }
+            | JetCommand::CombatDrop { .. } => Ok(()),
         };
         if let Err(e) = r {
             self.events.push(format!("frame {}: aircraft {id}: {e}", self.frame));
@@ -795,6 +850,9 @@ impl Simulation {
     /// `JetAIUpdate::aiDoCommand`: true when the order was kept, replaced or
     /// ignored; false when the caller should carry it out now.
     pub(crate) fn jet_order(&mut self, id: u32, command: JetCommand) -> bool {
+        if self.chinook(id).is_some() {
+            return self.chinook_order(id, command);
+        }
         if self.jet(id).is_none() || self.objects[&id].ai.dead {
             return false;
         }

@@ -146,8 +146,13 @@ impl Simulation {
     pub(crate) fn ground_movement(&self, id: u32) -> bool {
         let o = &self.objects[&id];
         let t = &self.templates.objects[&o.template];
-        t.locomotor().and_then(|n| self.templates.locomotors.get(n)).is_some_and(|l| l.surface_movement())
-            && !o.disabled.has(crate::disabled::DisabledReason::Held)
+        // A landed helicopter is on its ground locomotor.
+        let l = if o.chinook.is_some() {
+            self.active_locomotor(o)
+        } else {
+            t.locomotor().and_then(|n| self.templates.locomotors.get(n))
+        };
+        l.is_some_and(|l| l.surface_movement()) && !o.disabled.has(crate::disabled::DisabledReason::Held)
     }
     pub(crate) fn footprint(&self, id: u32) -> (i32, bool) {
         radius_and_center(self.templates.objects[&self.objects[&id].template].collision_radius())
@@ -419,6 +424,55 @@ impl Simulation {
             }
         }
         false
+    }
+
+    /// `Pathfinder::adjustToLandingDestination`: the nearest cells, in the same
+    /// spiral, with nothing on them or headed for them (`checkForLanding`).
+    pub(crate) fn adjust_to_landing(&self, id: u32, dest: &mut [f32; 2]) {
+        let (w, h) = (self.grid.width as f32 * CELL, self.grid.height as f32 * CELL);
+        let on_map = |p: [f32; 2]| p[0] >= 0.0 && p[1] >= 0.0 && p[0] < w && p[1] < h;
+        let at = self.objects[&id].position;
+        if !on_map(*dest) && !on_map([at[0], at[1]]) {
+            return; // a scripted arrival
+        }
+        let (r, center) = self.footprint(id);
+        let layer = self.grid.destination(&self.map, *dest).layer;
+        let half = if center { 0.0 } else { CELL / 2.0 };
+        let mut at = (((dest[0] + half) / CELL).floor() as i32, ((dest[1] + half) / CELL).floor() as i32);
+        let mut pf = self.pathfinder(id);
+        // checkDestination(NULL, ...): anyone's goal is in the way.
+        (pf.mover.radius, pf.mover.center, pf.mover.aircraft_goals) = (r, center, false);
+        (pf.mover.ignore_obstacle, pf.mover.ignore_unit) = (0, 0);
+        let free = |(x, y): (i32, i32)| {
+            let kind = self.grid.cell_at(layer, x, y).map(|c| c.kind);
+            kind.is_some_and(|k| !matches!(k, CellType::Cliff | CellType::Water | CellType::Impassable))
+                && pf.check_destination(x, y, layer)
+                && Self::covered((x, y), r, center).all(|(i, j)| {
+                    let goal = self.unit_cells.get(layer, i, j).goal_unit;
+                    goal == 0 || goal == id
+                })
+        };
+        if free(at) {
+            *dest = coord_of_cell(at.0, at.1, center);
+            return;
+        }
+        let mut limit = 400;
+        let mut delta = 1;
+        while limit > 0 {
+            for (di, dj, grow) in [(1, 0, false), (0, 1, true), (-1, 0, false), (0, -1, true)] {
+                for _ in 0..delta {
+                    at = (at.0 + di, at.1 + dj);
+                    limit -= 1;
+                    if free(at) {
+                        *dest = coord_of_cell(at.0, at.1, center);
+                        return;
+                    }
+                }
+                if grow {
+                    delta += 1;
+                }
+            }
+        }
     }
 
     /// `Pathfinder::snapClosestGoalPosition`, after `adjustDestination` failed.

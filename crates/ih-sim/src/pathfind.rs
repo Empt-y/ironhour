@@ -120,6 +120,8 @@ pub struct Mover {
     /// `getIgnoredObstacleID` as an obstacle key (0 for none): that structure's
     /// cells count as clear.
     pub ignore_obstacle: u32,
+    /// The same as an object ID (0 for none), when it is a unit.
+    pub ignore_unit: u32,
 }
 
 /// `checkForMovement`'s `TCheckMovementInfo` results.
@@ -294,6 +296,11 @@ pub struct Pathfinder<'a> {
 }
 
 impl Pathfinder<'_> {
+    /// The ignored obstacle (`getIgnoredObstacleID`) as a unit: a transport one
+    /// is getting into is not in the way.
+    fn entering(&self, unit: u32) -> bool {
+        self.mover.ignore_unit != 0 && unit == self.mover.ignore_unit
+    }
     /// `isObstaclePresent(m_ignoreObstacleID)`.
     fn ignored(&self, c: &Cell) -> bool {
         self.mover.ignore_obstacle != 0
@@ -361,7 +368,7 @@ impl Pathfinder<'_> {
             let cell = self.cell(layer, i, j)?;
             let c = self.units.get(cell.layer, i, j);
             // (`allyGoal` only matters to attack paths.)
-            if c.flags == CellFlags::NoUnits || c.pos_unit == self.mover.id {
+            if c.flags == CellFlags::NoUnits || c.pos_unit == self.mover.id || self.entering(c.pos_unit) {
                 continue;
             }
             let mut check = false;
@@ -412,11 +419,14 @@ impl Pathfinder<'_> {
                 }
                 return false;
             }
-            // No ignored obstacle yet (`getIgnoredObstacleID`).
             if matches!(cell.kind, CellType::Obstacle | CellType::Impassable | CellType::BridgeImpassable) {
                 return false;
             }
-            if c.flags == CellFlags::NoUnits || c.goal_unit == self.mover.id || c.goal_unit == 0 {
+            if c.flags == CellFlags::NoUnits
+                || c.goal_unit == self.mover.id
+                || c.goal_unit == 0
+                || self.entering(c.goal_unit)
+            {
                 continue;
             }
             let Some(unit) = self.objects.get(&c.goal_unit) else { continue };
@@ -834,6 +844,8 @@ impl Pathfinder<'_> {
         if g.cell.pinched
             && let Some(p) = g.parent
             && !s.get(p).cell.pinched
+            // ironhour: not back into the structure one is leaving (`ignored`).
+            && !self.ignored(&s.get(p).cell)
         {
             goal = p;
         }

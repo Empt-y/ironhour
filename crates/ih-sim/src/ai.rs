@@ -25,6 +25,8 @@ pub enum AiState {
     Guard = 16,
     FaceObject = 33,
     FacePosition = 34,
+    /// `AI_RAPPEL_INTO`: down a helicopter's rope (`chinook`).
+    Rappel = 35,
     /// `AI_EXIT`.
     Exit = 37,
     /// One of an aircraft's own states (`jets::JetState`).
@@ -78,6 +80,10 @@ pub struct AiMachine {
     pub halted_dock: Option<crate::supply::DockMachine>,
     /// The container being entered (`AI_ENTER`) or left (`AI_EXIT`).
     pub enter: Option<u32>,
+    /// `m_pathGoalPosition` while entering a helicopter, which may have moved.
+    pub enter_goal: Option<[f32; 2]>,
+    /// `AIRappelState` (`chinook`).
+    pub rappel: Option<crate::chinook::Rappel>,
 }
 impl AiMachine {
     pub fn begin(&mut self, state: AiState, frame: u32) {
@@ -94,6 +100,8 @@ impl AiMachine {
         self.guard = None;
         self.ignore_obstacle = None;
         self.enter = None;
+        self.enter_goal = None;
+        self.rappel = None;
         if let Some(d) = self.dock.take() {
             self.halted_dock = Some(d);
         }
@@ -125,6 +133,8 @@ impl AiMachine {
         self.face_position = None;
         self.face_object = None;
         self.attack = None;
+        self.enter_goal = None;
+        self.rappel = None;
         if let Some(d) = self.dock.take() {
             self.halted_dock = Some(d);
         }

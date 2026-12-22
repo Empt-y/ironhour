@@ -4,6 +4,7 @@ pub mod airfield;
 pub mod attack;
 pub mod body;
 pub mod bridges;
+pub mod chinook;
 pub mod construction;
 pub mod contain;
 pub mod crash;

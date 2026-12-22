@@ -89,6 +89,18 @@ pub fn run(vfs: &Vfs, language: &str, path: &Path, trace: Option<&Path>, watch: 
                 o.blocked_frames,
                 o.blocked_by
             );
+            if let Some(c) = &o.chinook {
+                println!(
+                    "      chinook {:?} {:?} dest {:?} healing {} pending {:?} riders {:?} ropes {}",
+                    c.status,
+                    c.state,
+                    c.dest,
+                    c.healing,
+                    c.pending.then_some(&c.command),
+                    a.riders_of(o.id),
+                    c.ropes.len()
+                );
+            }
             if let Some(j) = &o.jet {
                 let ammo: Vec<i32> = o.weapon_set.weapons.iter().flatten().map(|w| w.ammo).collect();
                 println!(

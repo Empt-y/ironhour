@@ -153,6 +153,7 @@ impl Controls {
                 | "DOZER_REPAIR"
                 | "GUARD"
                 | "ENTER"
+                | "COMBATDROP"
         )
     }
     pub fn available(&self, b: &Button, sim: &Simulation, selected: &[u32], player: u32) -> bool {
@@ -198,6 +199,7 @@ impl Controls {
                         .and_then(|p| p.required_science.as_ref())
                         .is_none_or(|s| sim.players.get(&player).is_some_and(|p| p.sciences.contains(s)))
             }
+            "COMBATDROP" => sim.can_combat_drop(o.id),
             "SELL" => sim.templates.objects[&o.template].has_kind("STRUCTURE"),
             _ => true,
         }
@@ -262,6 +264,14 @@ impl Controls {
                     "SET_RALLY_POINT" => Command::SetRallyPoint { object, position: point? },
                     "DOZER_REPAIR" => Command::Repair { dozer: object, target: target? },
                     "ENTER" => Command::Enter { object, target: target? },
+                    "COMBATDROP" => {
+                        if !sim.can_combat_drop(object) {
+                            return None;
+                        }
+                        // Into a building that can be entered, else down beside it.
+                        let target = target.filter(|t| sim.can_combat_drop_into(object, *t));
+                        Command::CombatDrop { object, target, position: point? }
+                    }
                     "GUARD" => Command::Guard { object, position: point? },
                     "ATTACK_MOVE" => {
                         if let Some(target) = target {

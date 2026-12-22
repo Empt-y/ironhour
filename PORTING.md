@@ -1253,9 +1253,7 @@ From `DockUpdate.cpp`, `SupplyWarehouseDockUpdate.cpp`, `SupplyCenterDockUpdate.
 - `m5-supply` (stock): a China Supply Center builds two trucks that earn
   8,800 from the north-west supply dock in three minutes. `sim-run` now prints
   money, trucks and partly emptied warehouses.
-- Not yet: GLA workers (`WorkerAIUpdate`), the Chinook's own flight states (it
-  uses the truck machine), supply drones, stealth grants, supply boosts from
-  upgrades, crippled docks, sold or unfinished docks, shroud, computer
+- Not yet: GLA workers (`WorkerAIUpdate`), supply drones, stealth grants, crippled docks, sold or unfinished docks, shroud, computer
   players' doubled scan range, rally points after docking, damaged-model
   bones. Docks are searched in object order rather than each player's
   registration list (the same order for objects present from the start).
@@ -2918,17 +2916,17 @@ Fixed on the way:
   (`KeepObjectDie`, structure collapse and topple, battle bus, neutron missile, and
   civilian buildings that leave rubble) still use it as a stand-in.
 - An aircraft without `JetAIUpdate` (a Chinook) ordered into an airfield crashed the
-  first version of this work; it now stops over it, as the original's enter state does.
+  first version of this work; it then stopped over it; it now lands (see below).
 - `map-render --scenario` draws units built during the scenario.
 
 Checks: `tests/aircraft.rs` (11 tests on a made-up airfield), and four scenarios:
 
 | Scenario | Hash |
 |---|---|
-| `m8-airfield` (Comanche and two Raptors: sortie, repair, guard) | `adcf02e3e715e1db` |
+| `m8-airfield` (Comanche and two Raptors: sortie, repair, guard) | `4be61c96b1375377` |
 | `m8-airfield-lost` (MIGs lose their airfield and find another) | `0a62ce35bf07c540` |
 | `m8-aurora` (Aurora and Raptor against a Gattling Cannon) | `ec879cf1ccc6dde2` |
-| `m8-airfield-contra` (Contra X F-16XLs) | `6c56f45fe5fa2e55` |
+| `m8-airfield-contra` (Contra X F-16XLs; a Comanche repaired) | `77387378daf3f0cb` |
 
 All 34 scenarios replay with matching hashes. The older scenarios' hashes all
 changed, because the list of modules is part of them. The 36 matches
@@ -2939,10 +2937,59 @@ they did before aircraft: the Air Force General loses and four are undecided aft
 
 Not yet:
 
-- Chinook landing (`ChinookAIUpdate`), so Chinooks are not repaired at airfields.
-  Every Contra X helicopter seen in its Air Force data uses it, the Comanche included.
 - Aircraft carriers (`FlightDeckBehavior`), aircraft that only deliver
   (`DeliverPayload`: paradrops and airstrikes), countermeasures, flying around tall
   buildings, handing parked aircraft over when an airfield is captured.
 - Ejecting pilots (`EjectPilotDie`), rolling and pitching in turns, looping crash
   animations, smoke that follows a falling aircraft, the lock-on cursor, some sounds.
+
+### Transport helicopters
+
+From `ChinookAIUpdate.cpp`, `AIRappelState` in `AIStates.cpp` and
+`ActionManager::canGetRepairedAt`: `chinook.rs` in `ih-sim`. Contra X uses the same
+class for its Air Force helicopters, the Comanche included.
+
+- A Chinook lands when someone wants to get in or out, stays down while they do, and
+  lifts off again. Soldiers walk to where it comes down and follow it if it moves.
+  On the ground it stands in others' way like a vehicle. Other orders wait until it
+  is in the air.
+- Sent to an airfield, it lands beside it, is repaired and lifts off. An order given
+  during the repair ends it.
+- Combat drop: it flies over a point or a building and lowers its ropes, and those who
+  can rappel go down. Into an enemy building each kills up to two of the garrison
+  (and dies on killing two), then the rest take it over; at a full one, they end beside it. The game's
+  Combat Drop button gives the order.
+- Carrying passengers costs it the supplies aboard and stops the gathering. Supply
+  Lines adds to each of its deliveries.
+- Shot down in the air, it takes its passengers with it.
+
+Changed on the way, for everyone:
+
+- `findPositionAround` tests the real shapes instead of their bounding circles. Contra X
+  maps have flat objects so wide that no spot ever counted as free. Supply trucks,
+  builders and new units therefore wait or stop closer to buildings.
+- The transport a unit is getting into no longer blocks its own path, as in the original.
+- A walk out of a building no longer ends inside its wall. The original has the rule
+  that caused it (`buildActualPath` steps back from a pinched goal); this is an
+  ironhour exception.
+
+Differences: a unit without a container (the Contra X Comanche) carries out an order
+given on the ground once it flies, where the original forgets it; a repaired helicopter
+is done with its airfield at lift-off.
+
+Checks: `tests/helicopters.rs` (14 tests on made-up data), and two scenarios:
+
+| Scenario | Hash |
+|---|---|
+| `m8-chinook` (boarding, unloading, a building stormed, repair) | `7b3e684c940bc8e4` |
+| `m8-chinook-contra` (Contra X: boarding, a drop, repair) | `7838de2f5539ba0e` |
+
+All 36 scenarios replay with matching hashes. Besides the two airfield ones above, five
+older ones changed: `m4-air-contra`, `m5-construction`, `m5-production`, `m5-supply`,
+`m5-transports`. The 36 matches against an idle player are still all won, and the five
+Hard games between computer players end as before (the Air Force General loses, now
+after 47,548 frames; four undecided after 60,000).
+
+Not yet: moving to a point to unload there and leaving the map (used by reinforcement
+scripts), riders on a Helix's back, the drawn ropes, rotor wash, and boarding a
+transport by right-clicking it in the game (the Enter button works).

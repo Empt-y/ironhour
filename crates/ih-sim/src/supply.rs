@@ -8,9 +8,8 @@
 //! `Player::findClosestByKindOf`, `PartitionManager::findPositionAround`/`tryPosition`,
 //! and `W3DModelDraw::getPristineBonePositionsForConditionState` for dock bones.
 //!
-//! Not ported yet: workers (`WorkerAIUpdate`), the Chinook's own flight states
-//! (it uses the truck machine), supply drones, stealth grants, supply boosts
-//! from upgrades, crippled docks, sold or under-construction docks, shroud,
+//! A Chinook's flight states and its supply boost are in `chinook`. Not ported
+//! yet: workers (`WorkerAIUpdate`), supply drones, stealth grants, crippled docks, sold or under-construction docks, shroud,
 //! computer players' doubled scan distance, rally points after docking, and the
 //! warehouse's damaged-model bones (bones come from the default model). Docks
 //! are found in object order rather than through each player's registration
@@ -354,7 +353,9 @@ impl Simulation {
         if matches!(kind, CellType::Cliff | CellType::Impassable | CellType::Water) {
             return None;
         }
-        // iteratePotentialCollisions with a 5-unit sphere.
+        // iteratePotentialCollisions with a 5-unit sphere: the bodies' own shapes
+        // (a mod's maps have wide flat ones, whose bounding circles cover the map).
+        use crate::traffic::{Collider, Geom, shapes_touch};
         for other in self.partition.candidates([x, y], 5.0, 5.0 + self.collision_radius_bound) {
             if Some(other) == ignore || Some(other) == path_for {
                 continue;
@@ -363,8 +364,18 @@ impl Simulation {
             if o.status & crate::body::status::NO_COLLISIONS != 0 {
                 continue;
             }
-            let r = Self::bounding(&self.templates.objects[&o.template]).0;
-            if (o.position[0] - x).powi(2) + (o.position[1] - y).powi(2) < (r + 5.0).powi(2) {
+            let them = self.collider(other);
+            let spot = Collider {
+                geom: Geom::Sphere,
+                position: [x, y, z],
+                major: 5.0,
+                minor: 5.0,
+                radius: 5.0,
+                angle,
+                ..them
+            };
+            // `PartitionFilterWouldCollide`: the height test starts at each one's position.
+            if z + 5.0 >= o.position[2] && z <= o.position[2] + them.top && shapes_touch(&spot, &them, 0.0) {
                 return None;
             }
         }
@@ -540,8 +551,9 @@ impl Simulation {
             }
             DockKind::Center => {
                 let owner = self.objects[&dock].owner;
+                let boost = self.supply_boost(docker);
                 let t = self.objects.get_mut(&docker).unwrap().truck.as_mut().unwrap();
-                let value = t.boxes as u32 * self.templates.supply_box_value;
+                let value = t.boxes as u32 * self.templates.supply_box_value + boost;
                 t.boxes = 0;
                 if value > 0 {
                     self.player(owner).deposit(value);
@@ -563,6 +575,9 @@ impl Simulation {
             return false;
         }
         let Some(t) = self.objects[&truck].truck.as_ref() else { return false };
+        if !self.available_for_supplying(truck) {
+            return false;
+        }
         match d.kind {
             DockKind::Warehouse => d.boxes != 0 && self.relationship(dest, truck) != Relationship::Enemies,
             DockKind::Center => t.boxes != 0 && o.owner == self.objects[&truck].owner,
@@ -605,6 +620,12 @@ impl Simulation {
     pub(crate) fn begin_dock(&mut self, id: u32, dock: u32, from_ai: bool) {
         if self.validate_mobile_quiet(id).is_err() || !self.objects.contains_key(&dock) {
             return;
+        }
+        if self.chinook(id).is_some() {
+            self.objects.get_mut(&id).unwrap().ai.cmd_from_ai = from_ai;
+            if self.chinook_order(id, crate::jets::JetCommand::Dock { dock, from_ai }) {
+                return;
+            }
         }
         let frame = self.frame;
         let o = self.objects.get_mut(&id).unwrap();
@@ -875,7 +896,7 @@ impl Simulation {
     }
 
     /// `AIInternalMoveToState::onEnter`.
-    fn internal_move_enter(&mut self, id: u32, goal: [f32; 3], adjust: bool) -> Ret {
+    pub(crate) fn internal_move_enter(&mut self, id: u32, goal: [f32; 3], adjust: bool) -> Ret {
         let state = if adjust { AiState::MoveTo } else { AiState::FollowPath };
         let goal = self.choose_goal(id, [goal[0], goal[1]], state, adjust);
         match self.route_to_waypoint(id, goal, true) {
@@ -895,7 +916,7 @@ impl Simulation {
         }
     }
     /// `AIInternalMoveToState::update`.
-    fn internal_move_update(&mut self, id: u32) -> Ret {
+    pub(crate) fn internal_move_update(&mut self, id: u32) -> Ret {
         self.repath_traffic(id);
         self.drive(id);
         if self.objects[&id].target.is_none() { Ret::Success } else { Ret::Continue }
@@ -939,7 +960,7 @@ impl Simulation {
         use TruckState::*;
         let o = &self.objects[&id];
         let t = o.truck.as_ref()?;
-        let idle = !o.ai.active();
+        let idle = !o.has_orders() && !self.chinook_waiting(id);
         let docking = o.ai.state == AiState::Dock;
         let not_docking_or_idle = !idle && !docking;
         match state {
@@ -979,7 +1000,7 @@ impl Simulation {
                 if t.force_busy {
                     Some(Busy)
                 } else if idle {
-                    Some(Wanting)
+                    self.available_for_supplying(id).then_some(Wanting)
                 } else if not_docking_or_idle {
                     Some(Busy)
                 } else {
@@ -1013,7 +1034,7 @@ impl Simulation {
                 Ret::Failure
             }
             TruckState::Regrouping => {
-                if self.objects[&id].ai.active() {
+                if self.objects[&id].has_orders() || self.chinook_waiting(id) {
                     Ret::Continue
                 } else {
                     Ret::Success

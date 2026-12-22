@@ -1,0 +1,83 @@
+# Contra X: an Air Force Chinook (2) lands for four of the mod's Rangers (3 to
+# 6), who then rappel at a point where an enemy Ranger (7) stands. Damaged, it
+# lands beside its airfield (1), is repaired and lifts off.
+map = "Tournament Desert"
+seed = 7
+frames = 2700
+
+[[spawn]]
+template = "AirF_AmericaAirfield"
+position = [900.0, 900.0]
+owner = 1
+
+[[spawn]]
+template = "AirF_AmericaVehicleChinook"
+position = [1000.0, 1300.0]
+owner = 1
+
+[[spawn]]
+template = "AirF_AmericaInfantryRanger"
+position = [1080.0, 1300.0]
+owner = 1
+
+[[spawn]]
+template = "AirF_AmericaInfantryRanger"
+position = [1080.0, 1320.0]
+owner = 1
+
+[[spawn]]
+template = "AirF_AmericaInfantryRanger"
+position = [1080.0, 1340.0]
+owner = 1
+
+[[spawn]]
+template = "AirF_AmericaInfantryRanger"
+position = [1080.0, 1360.0]
+owner = 1
+
+[[spawn]]
+template = "AmericaInfantryRanger"
+position = [1300.0, 1290.0]
+owner = 2
+
+[[commands]]
+frame = 150
+kind = "enter"
+object = 3
+target = 2
+
+[[commands]]
+frame = 150
+kind = "enter"
+object = 4
+target = 2
+
+[[commands]]
+frame = 150
+kind = "enter"
+object = 5
+target = 2
+
+[[commands]]
+frame = 150
+kind = "enter"
+object = 6
+target = 2
+
+[[commands]]
+frame = 800
+kind = "combat_drop"
+object = 2
+position = [1300.0, 1300.0]
+
+[[commands]]
+frame = 1600
+kind = "damage"
+object = 2
+amount = 100.0
+
+[[commands]]
+frame = 1650
+kind = "enter"
+object = 2
+target = 1

@@ -15,9 +15,9 @@
 //! Not ported yet: garrisons, tunnels, Overlord/Helix-style containers,
 //! parachutes, heal containers, passengers firing from inside, stealth
 //! garrisons, booby traps, exiting instantly, enemies kicking riders out of
-//! a shared container, moving targets while entering (the goal is where the
-//! transport was when the order started), `KeepContainerVelocityOnExit`,
-//! falling riders, and the aircraft/airfield entry rules.
+//! a shared container, moving targets while entering (only helicopters are
+//! followed; for others the goal is where the transport was when the order
+//! started), and `KeepContainerVelocityOnExit`.
 use crate::{
     SimError, Simulation,
     ai::{AiState, Outcome},
@@ -268,7 +268,7 @@ impl Simulation {
     }
 
     /// `TransportContain::isValidContainerFor` with `OpenContain`'s checks.
-    fn valid_container_for(&self, container: u32, rider: u32, check_capacity: bool) -> bool {
+    pub(crate) fn valid_container_for(&self, container: u32, rider: u32, check_capacity: bool) -> bool {
         let Some(c) = self.contain(container) else { return false };
         let t = &self.templates.objects[&self.objects[&rider].template];
         if c.data.allow_inside.as_ref().is_some_and(|k| !k.iter().any(|k| t.has_kind(k)))
@@ -359,8 +359,17 @@ impl Simulation {
             self.objects.get_mut(&id).unwrap().ai.cmd_from_ai = from_ai;
             return self.begin_landing(id, target);
         }
+        if self.can_get_repaired_at(id, target) {
+            self.objects.get_mut(&id).unwrap().ai.cmd_from_ai = from_ai;
+            self.jet_order(id, crate::jets::JetCommand::Land(target));
+            self.wake_ai(id);
+            return Ok(());
+        }
         if !self.can_enter_object(id, target, false) {
             return Err(SimError(format!("object {id} cannot enter {target}")));
+        }
+        if self.chinook(id).is_some() && self.chinook_order(id, crate::jets::JetCommand::Enter { target, from_ai }) {
+            return Ok(());
         }
         let frame = self.frame;
         let o = self.objects.get_mut(&id).unwrap();
@@ -373,7 +382,10 @@ impl Simulation {
             return Ok(());
         }
         let goal = self.objects[&target].position;
-        self.objects.get_mut(&id).unwrap().ai.ignore_obstacle = Some(target);
+        let flying = self.chinook(target).is_some();
+        let ai = &mut self.objects.get_mut(&id).unwrap().ai;
+        ai.ignore_obstacle = Some(target);
+        ai.enter_goal = flying.then_some([goal[0], goal[1]]);
         // setAdjustsDestination(false)
         let wp = self.choose_goal(id, [goal[0], goal[1]], AiState::FollowPath, false);
         match self.route_to_waypoint(id, wp, true) {
@@ -412,7 +424,26 @@ impl Simulation {
         }
         self.repath_traffic(id);
         self.drive(id);
+        let flying = self.chinook(goal).is_some();
+        if flying && !self.follow_helicopter(id, goal) {
+            self.end_order(id, Outcome::Failure);
+            return 1;
+        }
+        // OpenContain::onCollide: flyers are not in the collision pass.
+        if flying && self.chinook_landed(goal) {
+            let down = crate::traffic::Collider { enabled: true, ..self.collider(goal) };
+            if crate::traffic::contact(self.collider(id), down) {
+                self.contain_collide(goal, id);
+                if self.objects[&id].ai.state != AiState::Enter {
+                    return 1;
+                }
+            }
+        }
         if self.objects[&id].target.is_some() {
+            return 1;
+        }
+        // Under a helicopter: wait for it to land.
+        if flying && self.height_above_terrain(goal) > 0.0 && self.height_above_terrain(id) <= 0.0 {
             return 1;
         }
         // Arrived: inside the footprint is close enough to get in.
@@ -430,6 +461,35 @@ impl Simulation {
             self.end_order(id, Outcome::Success);
         }
         1
+    }
+
+    /// `AIInternalMoveToState::update` with a goal that moves: a new path when a
+    /// helicopter has gone somewhere else (`isSamePosition`, at most every
+    /// `MIN_REPATH_TIME`). False when it is down where there is no way to it.
+    fn follow_helicopter(&mut self, id: u32, goal: u32) -> bool {
+        const MIN_REPATH_TIME: u32 = 10;
+        let (o, g) = (&self.objects[&id], self.objects[&goal].position);
+        let here = [o.position[0], o.position[1]];
+        let aimed = o.ai.enter_goal.unwrap_or(here);
+        let dist2 = |a: [f32; 2]| (g[0] - a[0]).powi(2) + (g[1] - a[1]).powi(2);
+        // (A path ends half a unit off, so smaller drifts do not matter.)
+        if self.frame.saturating_sub(o.last_repath) <= MIN_REPATH_TIME || dist2(aimed) <= (dist2(here) * 0.01).max(1.0)
+        {
+            return true;
+        }
+        let wp = self.choose_goal(id, [g[0], g[1]], AiState::FollowPath, false);
+        let route = self.route_to_waypoint(id, wp, true);
+        let flying = self.height_above_terrain(goal) > 0.0;
+        let frame = self.frame;
+        let o = self.objects.get_mut(&id).unwrap();
+        o.last_repath = frame;
+        // It may be over ground no one can walk on.
+        let Ok((path, to)) = route else { return flying };
+        o.path = path;
+        o.path.push_front(Waypoint { position: here, layer: o.layer });
+        o.target = Some(to);
+        o.ai.enter_goal = Some([g[0], g[1]]);
+        true
     }
 
     /// `OpenContain::onCollide`: a unit trying to enter that touches the container gets in.
@@ -716,7 +776,7 @@ impl Simulation {
 
     /// `removeFromContainViaIterator` and `TransportContain::onRemoving`: the rider
     /// is back in the world at the container's position (or its exit bone).
-    fn remove_from_contain(&mut self, container: u32, rider: u32) {
+    pub(crate) fn remove_from_contain(&mut self, container: u32, rider: u32) {
         let Some(data) = self.contain(container).map(|c| c.data.clone()) else { return };
         let list = self.rider_list_mut(container);
         let Some(i) = list.iter().position(|r| *r == rider) else { return };
@@ -795,6 +855,10 @@ impl Simulation {
 
     /// `TransportContain::isSpecificRiderFreeToExit`.
     fn rider_free_to_exit(&self, container: u32, rider: u32) -> bool {
+        // A helicopter has to land first; those in one shot down are lost.
+        if !self.free_to_exit(container, rider) {
+            return false;
+        }
         // Only transports can refuse (OpenContain says yes).
         if self.contain(container).is_some_and(|c| c.data.garrison || c.data.tunnel) || self.airborne_now(container) {
             return true;
@@ -851,6 +915,10 @@ impl Simulation {
             return Ok(());
         }
         let _ = c;
+        if self.chinook(id).is_some() && self.chinook_order(id, crate::jets::JetCommand::Evacuate) {
+            self.wake_ai(id);
+            return Ok(());
+        }
         for r in self.riders_of(id) {
             if self.has_ai(r) {
                 self.begin_exit_via(r, Some(id), from_ai)?;
@@ -869,7 +937,8 @@ impl Simulation {
             self.end_order(id, Outcome::Failure);
             return 1;
         }
-        if self.exit_busy(goal) {
+        // WAIT_TO_EXIT
+        if !self.free_to_exit(goal, id) || self.exit_busy(goal) {
             return 1;
         }
         if !self.rider_free_to_exit(goal, id) {
@@ -884,7 +953,7 @@ impl Simulation {
     }
 
     /// `OpenContain::exitObjectViaDoor`.
-    fn exit_object_via_door(&mut self, container: u32, rider: u32) {
+    pub(crate) fn exit_object_via_door(&mut self, container: u32, rider: u32) {
         if self.contain(container).is_some_and(|c| c.data.garrison) {
             return self.garrison_exit(container, rider);
         }
